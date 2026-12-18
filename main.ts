@@ -32,7 +32,7 @@ const entryMeta = {
   bountyUrl: 'https://make.fun/bounty/best-stealth-game-20261216-1200',
   genre: 'pinball stealth',
   tables: ['Neon Alley', 'Cosmic Carnival', 'Vault Jackpot', 'Lunar Eclipse'],
-  controls: 'SPACE plunge, WASD nudge (release to brake), SHIFT/C sneak, Q/E flippers, click decoy, R restart',
+  controls: 'SPACE plunge (perfect-plunge zone), WASD nudge (release to brake), SHIFT/C sneak, Q/E flippers, click decoy with aim preview, P pause, M mute, R restart',
   offline: true,
   networkRequests: 0,
 } as const;

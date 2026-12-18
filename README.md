@@ -18,8 +18,20 @@ him; drain between the flippers and you relaunch at a score penalty.
 Four neon tables (Neon Alley, Cosmic Carnival, Vault Jackpot, Lunar Eclipse), wooden cabinet, wire ramps, synthesized pinball audio.
 
 Play: serve `game/` with any static server and open `index.html`.
-Hold SPACE to plunge, WASD nudges (release to brake), SHIFT/C sneak,
-Q/E (or Z//, or Left/Right arrow keys) flippers; releasing WASD brakes the ball, click throws a decoy ball, R restarts a table.
+Hold SPACE to plunge (release in the ★ zone for a Perfect Plunge bonus),
+WASD nudges (release to brake), SHIFT/C sneak,
+Q/E (or Z//, or Left/Right arrow keys) flippers, click throws a decoy ball
+(dotted preview shows the throw; noise ripples show exactly how far the
+clatter carries), P/Esc pauses, M mutes, R restarts a table.
+
+Stealth scoring: a gold speed arc around the ball fills toward knockout
+speed; slipping a warden who almost had you pays a Close Call bonus;
+finishing a table with no alarm pays the Unseen bonus plus a speed bonus
+against par, with a star rating per table and a thief grade (S–C) and
+persistent best score at the end. Table 1 teaches in three steps, and
+first-time hints explain noise, shadow-hiding and breaking line of sight.
+Audio is fully synthesized (stereo-panned to where sounds happen, with a
+tension pulse when a warden is about to be sure); no network requests.
 
 Entry program: `node main.ts` copies `game/` and `screenshots/` to
 `MAKEFUN_OUTPUT_DIR` (or `/output`) and writes `dossier.json` with the
