@@ -8,22 +8,25 @@
 // flat; roll slow into one and you are caught. Drain between the flippers
 // and you relaunch at a score penalty.
 import { LEVELS, WORLD } from './levels.js';
-import { unlockAudio, sfx } from './audio.js';
+import { unlockAudio, sfx, toggleMute, isMuted } from './audio.js';
 
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
+let ctx = canvas.getContext('2d');
+let DPR = 1;
 const statusEl = document.getElementById('status');
 let VW = 0, VH = 0, SCALE = 1, OX = 0, OY = 0;
 function resize() {
-  VW = canvas.width = innerWidth * devicePixelRatio;
-  VH = canvas.height = innerHeight * devicePixelRatio;
+  DPR = Math.min(devicePixelRatio || 1, 1.5); // cap fill cost on retina, still crisp
+  VW = canvas.width = innerWidth * DPR;
+  VH = canvas.height = innerHeight * DPR;
   SCALE = Math.min(VW / WORLD.w, VH / WORLD.h);
   OX = (VW - WORLD.w * SCALE) / 2; OY = (VH - WORLD.h * SCALE) / 2;
 }
 addEventListener('resize', resize); resize();
 
 const keys = new Set();
-let mouse = { x: WORLD.w / 2, y: WORLD.h / 2 };
+let mouse = { x: -200, y: -200, seen: false };
+const REDUCED_MOTION = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   if (!keys.has(k)) onKey(k);
@@ -32,11 +35,23 @@ addEventListener('keydown', (e) => {
 });
 addEventListener('keyup', (e) => { const k = e.key.toLowerCase(); keys.delete(k); onKeyUp(k); });
 canvas.addEventListener('mousemove', (e) => {
-  mouse.x = (e.clientX * devicePixelRatio - OX) / SCALE;
-  mouse.y = (e.clientY * devicePixelRatio - OY) / SCALE;
+  mouse.x = (e.clientX * DPR - OX) / SCALE;
+  mouse.y = (e.clientY * DPR - OY) / SCALE;
+  mouse.seen = true;
 });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('mousedown', () => { unlockAudio(); onMouseDown(); });
 addEventListener('mouseup', () => onMouseUp());
+
+// cached dot patterns: halftone print + DMD dots without per-frame arc storms
+const patternCache = {};
+function dotPattern(key, spacing, r, color) {
+  if (patternCache[key]) return patternCache[key];
+  const c = document.createElement('canvas'); c.width = c.height = spacing;
+  const g = c.getContext('2d');
+  g.fillStyle = color; g.beginPath(); g.arc(spacing / 2, spacing / 2, r, 0, 7); g.fill();
+  return patternCache[key] = ctx.createPattern(c, 'repeat');
+}
 
 // ---------- geometry helpers ----------
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -85,6 +100,18 @@ let hasRelic = false, pebblesLeft = 0, timeInLevel = 0, totalTime = 0, alarms = 
 let score = 0, multiplier = 1, targetsBonusDone = false, drains = 0;
 let launching = false, charge = 0, charging = false, shake = 0, thockT = 0, bumperChain = 0, chainT = 0;
 let message = '', messageT = 0, ambientT = 0, relicSparkT = 0, relicFlash = 0;
+let paused = false, levelAlarms0 = 0, levelDrains0 = 0, lastBonus = null;
+let levelScore0 = 0, retrying = false; // retry restores the table-start score (no relic farming)
+let decoyCool = 0, stillT = 0, tensionT = 0, hintFlags = {};
+let bestScore = 0;
+try { bestScore = Number(localStorage.getItem('pinball-heist-94-best')) || 0; } catch { bestScore = 0; }
+function saveBest() {
+  if (score <= bestScore) return false;
+  bestScore = score;
+  try { localStorage.setItem('pinball-heist-94-best', String(bestScore)); } catch { /* private mode */ }
+  return true;
+}
+const panOf = (x) => Math.max(-0.75, Math.min(0.75, (x / WORLD.w - 0.5) * 1.5));
 
 function loadLevel(i) {
   levelIdx = i; level = LEVELS[i];
@@ -92,7 +119,7 @@ function loadLevel(i) {
   guards = level.guards.map((g) => ({
     x: g.path[0][0], y: g.path[0][1], path: g.path, wp: 1, speed: g.speed,
     angle: Math.atan2(g.path[1][1] - g.path[0][1], g.path[1][0] - g.path[0][0]),
-    state: 'patrol', detect: 0, waitT: 0, lookT: 0, tx: 0, ty: 0, baseAngle: 0, stunT: 0, walkT: Math.random() * 6, alertPop: 0,
+    state: 'patrol', detect: 0, peakDetect: 0, waitT: 0, lookT: 0, tx: 0, ty: 0, baseAngle: 0, stunT: 0, walkT: Math.random() * 6, alertPop: 0,
   }));
   bumpers = level.bumpers.map((b) => ({ ...b, flash: 0 }));
   targets = level.targets.map(([x, y]) => ({ x, y, lit: false, flash: 0 }));
@@ -101,6 +128,8 @@ function loadLevel(i) {
   for (const f of flippers) f.ang = flipRest(f);
   decoys = []; ripples = []; particles = []; floaters = []; trail = [];
   hasRelic = false; multiplier = 1; targetsBonusDone = false;
+  levelAlarms0 = alarms; levelDrains0 = drains; paused = false; decoyCool = 0; stillT = 0; lastBonus = null;
+  if (retrying) { score = levelScore0; retrying = false; } else levelScore0 = score;
   pebblesLeft = level.pebbles; timeInLevel = 0;
   launching = true; charge = 0; charging = false;
   showMessage(level.name + ' — ' + level.sub);
@@ -126,7 +155,7 @@ function burst(x, y, color, n = 16, power = 190) {
   }
 }
 function makeNoise(x, y, radius) {
-  ripples.push({ x, y, t: 0 });
+  ripples.push({ x, y, t: 0, radius });
   for (const g of guards) {
     if (dist(g, { x, y }) < radius && g.state !== 'chase' && g.state !== 'stunned') {
       g.state = 'investigate'; g.tx = x; g.ty = y; g.waitT = 0;
@@ -135,29 +164,36 @@ function makeNoise(x, y, radius) {
 }
 
 function onKey(k) {
-  if (screen === 'title' && (k === ' ' || k === 'enter')) { screen = 'play'; score = 0; totalTime = 0; alarms = 0; drains = 0; loadLevel(0); }
-  else if (screen === 'caught' && (k === 'r' || k === ' ')) { screen = 'play'; loadLevel(levelIdx); }
+  if (k === 'm') { const m = toggleMute(); if (screen === 'play') showMessage(m ? 'Sound off (M to unmute)' : 'Sound on'); return; }
+  if (screen === 'title' && (k === ' ' || k === 'enter')) { screen = 'play'; score = 0; totalTime = 0; alarms = 0; drains = 0; hintFlags = {}; loadLevel(0); }
+  else if (screen === 'caught' && (k === 'r' || k === ' ')) { screen = 'play'; retrying = true; loadLevel(levelIdx); }
   else if (screen === 'levelDone' && (k === ' ' || k === 'enter')) {
     if (levelIdx + 1 < LEVELS.length) { screen = 'play'; loadLevel(levelIdx + 1); } else screen = 'victory';
   } else if (screen === 'victory' && (k === ' ' || k === 'enter')) { screen = 'title'; }
   else if (screen === 'play') {
-    if (k === 'r') loadLevel(levelIdx);
+    if (k === 'p' || k === 'escape') { paused = !paused; sfx.blip(); return; }
+    if (paused) return;
+    if (k === 'r') { retrying = true; loadLevel(levelIdx); }
     if (k === ' ' && launching) charging = true;
     if ((k === 'q' || k === 'z' || k === 'arrowleft') && !flippers[0].pressed) { flippers[0].pressed = true; sfx.flipper(); }
     if ((k === 'e' || k === '/' || k === 'arrowright') && !flippers[1].pressed) { flippers[1].pressed = true; sfx.flipper(); }
   }
 }
 function onKeyUp(k) {
-  if (screen !== 'play') return;
+  if (screen !== 'play' || paused) return;
   if (k === ' ' && launching && charging) launchBall();
   if (k === 'q' || k === 'z' || k === 'arrowleft') flippers[0].pressed = false;
   if (k === 'e' || k === '/' || k === 'arrowright') flippers[1].pressed = false;
 }
 function onMouseDown() {
   if (screen !== 'play') { onKey(' '); return; }
+  if (paused) { paused = false; return; }
   if (launching) { charging = true; return; }
   if (pebblesLeft <= 0) { showMessage('No decoy balls left — patience, thief'); return; }
+  if (decoyCool > 0) return;
+  decoyCool = 0.4;
   pebblesLeft--;
+  if (!hintFlags.decoy) { hintFlags.decoy = true; showMessage('Decoy away — wardens chase the clatter'); }
   const dx = mouse.x - player.x, dy = mouse.y - player.y, m = Math.max(1, Math.hypot(dx, dy));
   decoys.push({ x: player.x, y: player.y, vx: dx / m * 430, vy: dy / m * 430, r: 8, t: 0, noisy: 0 });
 }
@@ -165,7 +201,11 @@ function onMouseUp() { if (screen === 'play' && launching && charging) launchBal
 function launchBall() {
   charging = false; launching = false;
   const power = 0.35 + charge * 0.65;
-  player.vy = -(560 + charge * 560);
+  if (charge >= 0.55 && charge <= 0.88) {
+    addScore(250, player.x - 70, player.y - 90, 'PERFECT PLUNGE');
+    sfx.perfect();
+  }
+  player.vy = -(340 + charge * 760);
   player.vx = 0;
   sfx.launch(power);
   burst(player.x, player.y + 16, '#ffd23e', 12, 130);
@@ -174,7 +214,7 @@ function launchBall() {
 function drainBall() {
   drains++; score = Math.max(0, score - 1000);
   sfx.drain(); shake = Math.max(shake, 5);
-  showMessage('DRAINED! −1,000 · hold SPACE to relaunch');
+  showMessage(hasRelic ? 'DRAINED! −1,000 · relic still in hand — relaunch' : 'DRAINED! −1,000 · hold SPACE to relaunch');
   player.x = level.start[0]; player.y = level.start[1]; player.vx = 0; player.vy = 0;
   launching = true; charge = 0; charging = false; trail = [];
 }
@@ -238,10 +278,11 @@ function ballCollide(p, isPlayer) {
     p.vx += dx * 330; p.vy += dy * 330;
     if (isPlayer && b.flash <= 0.12) {
       b.flash = 0.45; bumperChain = chainT > 0 ? bumperChain + 1 : 0; chainT = 1.6;
-      sfx.bumper(bumperChain); shake = Math.max(shake, 3.5);
+      sfx.bumper(bumperChain, panOf(b.x)); shake = Math.max(shake, 3.5);
       addScore(250 + bumperChain * 150, b.x, b.y - b.r - 8, bumperChain >= 2 ? 'COMBO' : '');
       burst(b.x + dx * b.r, b.y + dy * b.r, b.color, 18, 230);
       makeNoise(b.x, b.y, 270);
+      if (!hintFlags.bumper) { hintFlags.bumper = true; showMessage('That ding draws wardens — noise is a tool and a trap'); }
     }
   }
   // standup targets
@@ -255,7 +296,7 @@ function ballCollide(p, isPlayer) {
     if (isPlayer && tg.flash <= 0) {
       tg.flash = 0.5;
       if (!tg.lit) {
-        tg.lit = true; sfx.target(); addScore(500, tg.x, tg.y - 24, 'TARGET');
+        tg.lit = true; sfx.target(panOf(tg.x)); addScore(500, tg.x, tg.y - 24, 'TARGET');
         burst(tg.x, tg.y, level.theme.accent, 14, 180);
         if (targets.every((t) => t.lit) && !targetsBonusDone) {
           targetsBonusDone = true; multiplier = Math.min(5, multiplier + 1); pebblesLeft++;
@@ -314,7 +355,7 @@ function guardSees(g) {
 
 function update(dt) {
   if (messageT > 0) messageT -= dt;
-  shake = Math.max(0, shake - dt * 26);
+  shake = REDUCED_MOTION ? 0 : Math.max(0, shake - dt * 26);
   thockT -= dt; chainT -= dt;
   for (const b of bumpers) b.flash = Math.max(0, b.flash - dt);
   for (const tg of targets) tg.flash = Math.max(0, tg.flash - dt);
@@ -338,8 +379,9 @@ function update(dt) {
   floaters = floaters.filter((fl) => fl.t < 1.45);
   for (const r of ripples) r.t += dt;
   ripples = ripples.filter((r) => r.t < 1.2);
-  if (screen !== 'play') return;
+  if (screen !== 'play' || paused) return;
   timeInLevel += dt; totalTime += dt;
+  decoyCool = Math.max(0, decoyCool - dt);
   if (seenFlash > 0) seenFlash -= dt;
   if (relicFlash > 0) relicFlash = Math.max(0, relicFlash - dt * 1.4);
 
@@ -366,9 +408,10 @@ function update(dt) {
     player.moving = !!(ax || ay);
     const accel = sneak ? 420 : 820;
     if (player.moving) { const m = Math.hypot(ax, ay); player.vx += ax / m * accel * dt; player.vy += ay / m * accel * dt; }
-    player.vy += 64 * dt; // table tilt gravity (gentle, so the ball stays steerable)
-    if (player.x > 886 && player.y < 170) player.vx -= 1050 * dt; // top arc guides ball into play
-    const damp = sneak ? 3.2 : player.moving ? 0.85 : 2.6; // release WASD = auto-brake
+    const inLane = player.x > 886;
+    player.vy += (inLane ? 520 : 64) * dt; // lane has real tilt; playfield stays steerable
+    if (inLane && player.y < 190) player.vx -= 1150 * dt; // top arc guides ball into play
+    const damp = inLane ? 0.3 : sneak ? 3.2 : player.moving ? 0.85 : 2.6; // release WASD = auto-brake
     player.vx *= Math.exp(-damp * dt); player.vy *= Math.exp(-damp * dt);
     const cap = player.x > 886 ? 1150 : 620, spd = speedOf(player);
     if (spd > cap) { player.vx *= cap / spd; player.vy *= cap / spd; }
@@ -393,7 +436,7 @@ function update(dt) {
         r.cool = 1.2;
         if (!r.lit) {
           r.lit = true;
-          sfx.rollover(rollovers.filter((o) => o.lit).length - 1);
+          sfx.rollover(rollovers.filter((o) => o.lit).length - 1, panOf(r.x));
           addScore(1000, r.x, r.y - 26, r.label);
           burst(r.x, r.y, level.theme.neon, 12, 150);
           if (rollovers.every((o) => o.lit)) {
@@ -408,6 +451,13 @@ function update(dt) {
   }
   for (const tr of trail) tr.t += dt;
   trail = trail.filter((tr) => tr.t < 0.32);
+  if (!launching && speedOf(player) < 18) {
+    stillT += dt;
+    if (stillT > 4 && !hintFlags.still) { hintFlags.still = true; showMessage('Ball parked — WASD nudges, SHIFT sneaks, click throws a decoy'); }
+  } else stillT = 0;
+  if (!hintFlags.shadow && player.sneak && inShadow(player)) {
+    hintFlags.shadow = true; showMessage('Hidden in shadow — wardens barely see a still, sneaking ball');
+  }
 
   // --- decoy balls roll, bounce and clatter ---
   for (const d of decoys) {
@@ -415,7 +465,7 @@ function update(dt) {
     d.vy += 64 * dt;
     d.vx *= Math.exp(-0.7 * dt); d.vy *= Math.exp(-0.7 * dt);
     stepBall(d, dt, false);
-    if (d.noisy <= 0 && speedOf(d) > 120) { d.noisy = 0.55; makeNoise(d.x, d.y, 240); sfx.pebble(); }
+    if (d.noisy <= 0 && speedOf(d) > 120) { d.noisy = 0.55; makeNoise(d.x, d.y, 240); sfx.pebble(panOf(d.x)); }
   }
   decoys = decoys.filter((d) => d.t < 6 && speedOf(d) > 24);
 
@@ -427,14 +477,24 @@ function update(dt) {
       continue;
     }
     const see = guardSees(g);
+    g.peakDetect = Math.max(g.peakDetect || 0, g.detect);
     if (see > 0) {
       const before = g.detect;
-      g.detect = Math.min(1, g.detect + see * dt * 0.85);
-      if (before < 0.35 && g.detect >= 0.35) { sfx.suspicious(); g.alertPop = 1; }
+      g.detect = Math.min(1, g.detect + see * dt * 0.78);
+      if (before < 0.35 && g.detect >= 0.35) {
+        sfx.suspicious(); g.alertPop = 1;
+        if (!hintFlags.spotted) { hintFlags.spotted = true; showMessage('Spotted! Break line of sight — crates and shadow hide you'); }
+      }
       if (g.detect >= 1 && g.state !== 'chase') { g.state = 'chase'; alarms++; sfx.alarm(); seenFlash = 0.6; g.alertPop = 1; }
       if (g.state === 'chase' || g.detect > 0.55) { g.tx = player.x; g.ty = player.y; }
     } else {
-      g.detect = Math.max(0, g.detect - dt * (g.state === 'chase' ? 0.12 : 0.3));
+      g.detect = Math.max(0, g.detect - dt * (g.state === 'chase' ? 0.12 : inShadow(player) ? 0.55 : 0.3));
+      if (g.state !== 'chase' && g.peakDetect > 0.68 && g.detect < 0.18) {
+        g.peakDetect = 0;
+        addScore(500, player.x, player.y - 40, 'CLOSE CALL');
+        sfx.closeCall();
+      }
+      if (g.detect < 0.1) g.peakDetect = Math.min(g.peakDetect, g.detect);
       if (g.state === 'chase' && g.detect <= 0.25) { g.state = 'suspicious'; g.lookT = 2.2; }
     }
     let moveTo = null, speed = g.speed;
@@ -485,6 +545,11 @@ function update(dt) {
     }
   }
 
+  // tension pulse while any warden is close to certain
+  tensionT -= dt;
+  const maxDetect = guards.reduce((m, g) => Math.max(m, g.state === 'stunned' ? 0 : g.detect), 0);
+  if (maxDetect > 0.55 && tensionT <= 0) { tensionT = maxDetect > 0.85 ? 0.42 : 0.7; sfx.tension(maxDetect); }
+
   // jackpot relic & exit ramp
   const relic = { x: level.relic[0], y: level.relic[1] };
   const exit = { x: level.exit[0], y: level.exit[1] };
@@ -496,9 +561,15 @@ function update(dt) {
     for (const g of guards) if (g.state === 'patrol') g.speed *= 1.12;
   }
   if (hasRelic && dist(player, exit) < 50) {
-    const bonus = alarms === 0 ? 5000 : 1000;
-    addScore(bonus, exit.x + 40, exit.y - 50, alarms === 0 ? 'UNSEEN BONUS' : 'ESCAPE BONUS');
+    const levelAlarms = alarms - levelAlarms0;
+    const unseen = levelAlarms === 0;
+    const par = [60, 75, 90, 105][levelIdx] || 90;
+    const timeBonus = Math.min(4000, Math.max(0, Math.round((par - timeInLevel) * 40 / 50) * 50));
+    const bonus = unseen ? 5000 : 1000;
+    lastBonus = { unseen, bonus, timeBonus, par, levelAlarms, levelDrains: drains - levelDrains0 };
+    addScore(bonus + timeBonus, exit.x + 40, exit.y - 50, unseen ? 'UNSEEN BONUS' : 'ESCAPE BONUS');
     screen = 'levelDone'; sfx.win(); burst(exit.x, exit.y, '#5affbe', 36, 280);
+    if (levelIdx + 1 >= LEVELS.length) saveBest();
   } else if (!hasRelic && dist(player, exit) < 50 && !launching) {
     showMessage('The exit ramp waits — jackpot first');
   }
@@ -524,6 +595,8 @@ function neonText(text, x, y, size, color, align = 'center') {
   ctx.textAlign = align;
   ctx.font = '900 ' + size + 'px "Arial Black", Arial, sans-serif';
   ctx.shadowColor = color; ctx.shadowBlur = 16;
+  ctx.lineWidth = Math.max(2, size / 9); ctx.strokeStyle = 'rgba(4,4,18,0.72)';
+  ctx.strokeText(text, x, y);
   ctx.fillStyle = color; ctx.fillText(text, x, y);
   ctx.shadowBlur = 0;
   ctx.globalAlpha = 0.72;
@@ -532,6 +605,46 @@ function neonText(text, x, y, size, color, align = 'center') {
   ctx.globalAlpha = 1;
 }
 
+// The playfield art is rich but mostly static: bake it once per table to an
+// offscreen canvas (software-rendered/headless browsers choke on hundreds of
+// shadowBlur + gradient draws per frame). Chase lamps and wall light strips
+// stay dynamic on top.
+let bakingTable = false, tableCache = null, tableCacheKey = '';
+function drawTableCached(t) {
+  const key = levelIdx + ':' + level.name;
+  if (tableCacheKey !== key) {
+    tableCacheKey = key;
+    tableCache = document.createElement('canvas');
+    tableCache.width = WORLD.w * 1.5; tableCache.height = WORLD.h * 1.5;
+    const mainCtx = ctx;
+    ctx = tableCache.getContext('2d');
+    ctx.setTransform(1.5, 0, 0, 1.5, 0, 0);
+    bakingTable = true;
+    drawTable(0);
+    bakingTable = false;
+    ctx = mainCtx;
+  }
+  ctx.drawImage(tableCache, 0, 0, WORLD.w, WORLD.h);
+  // dynamic chase lamps
+  const th = level.theme;
+  for (let i = 0; i < 28; i++) {
+    const x = 70 + (i % 14) * 62, y = i < 14 ? 544 : 86;
+    const on = Math.floor(t * 3 + i) % 3 === 0;
+    if (on) { ctx.fillStyle = 'rgba(255,220,140,0.28)'; ctx.beginPath(); ctx.arc(x, y, 11, 0, 7); ctx.fill(); }
+    ctx.fillStyle = on ? th.accent : 'rgba(255,255,255,0.14)';
+    ctx.beginPath(); ctx.arc(x, y, 4.5, 0, 7); ctx.fill();
+  }
+  // pulsing centre light strips on the chrome rails
+  for (const [x, y, w, h] of level.walls) {
+    const horiz = w >= h;
+    ctx.strokeStyle = th.neon2; ctx.lineWidth = 2;
+    ctx.globalAlpha = 0.55 + 0.3 * Math.sin(t * 4 + x);
+    ctx.beginPath();
+    if (horiz) { ctx.moveTo(x + 6, y + h / 2); ctx.lineTo(x + w - 6, y + h / 2); }
+    else { ctx.moveTo(x + w / 2, y + 6); ctx.lineTo(x + w / 2, y + h - 6); }
+    ctx.stroke(); ctx.globalAlpha = 1;
+  }
+}
 function drawTable(t) {
   const th = level.theme;
   // wooden cabinet
@@ -550,11 +663,8 @@ function drawTable(t) {
   ctx.fillStyle = felt; rr(22, 22, WORLD.w - 44, WORLD.h - 44, 26); ctx.fill();
   ctx.save(); rr(22, 22, WORLD.w - 44, WORLD.h - 44, 26); ctx.clip();
   // halftone dot print
-  ctx.fillStyle = 'rgba(255,255,255,0.05)';
-  for (let y = 44; y < WORLD.h - 30; y += 26)
-    for (let x = 44 + ((y / 26) % 2) * 13; x < WORLD.w - 30; x += 26) {
-      ctx.beginPath(); ctx.arc(x, y, 2.1, 0, 7); ctx.fill();
-    }
+  ctx.fillStyle = dotPattern('felt', 26, 2.1, 'rgba(255,255,255,0.05)');
+  ctx.fillRect(30, 30, WORLD.w - 60, WORLD.h - 60);
   // big playfield art per table
   ctx.save(); ctx.translate(460, 300); ctx.globalAlpha = 0.16;
   if (th.art === 'burst') {
@@ -591,8 +701,8 @@ function drawTable(t) {
     }
   }
   ctx.restore();
-  // insert lamps blinking in chase pattern
-  for (let i = 0; i < 28; i++) {
+  // insert lamps blinking in chase pattern (dynamic layer when cached)
+  for (let i = 0; !bakingTable && i < 28; i++) {
     const x = 70 + (i % 14) * 62, y = i < 14 ? 544 : 86;
     const on = Math.floor(t * 3 + i) % 3 === 0;
     ctx.fillStyle = on ? th.accent : 'rgba(255,255,255,0.14)';
@@ -630,8 +740,10 @@ function drawTable(t) {
   for (const [x, y, w, h] of level.shadows) {
     ctx.fillStyle = 'rgba(1,2,10,0.66)'; rr(x, y, w, h, 16); ctx.fill();
     ctx.strokeStyle = 'rgba(140,170,255,0.28)'; ctx.lineWidth = 1.6; ctx.stroke();
-    ctx.fillStyle = 'rgba(160,195,255,0.5)'; ctx.font = '700 11px Arial'; ctx.textAlign = 'center';
-    ctx.fillText('🌙 SHADOW', x + w / 2, y + 18);
+    ctx.fillStyle = 'rgba(190,220,255,0.92)'; ctx.font = '900 12px Arial'; ctx.textAlign = 'center';
+    ctx.shadowColor = '#7fb2ff'; ctx.shadowBlur = 7;
+    ctx.fillText(w >= 140 ? '🌙 SHADOW · SAFE' : '🌙 SAFE', x + w / 2, y < 100 ? y + h - 12 : y + 19);
+    ctx.shadowBlur = 0;
   }
   // shooter lane
   ctx.fillStyle = 'rgba(0,0,0,0.34)'; ctx.fillRect(888, 30, 50, 540);
@@ -666,7 +778,9 @@ function drawTable(t) {
   ctx.lineCap = 'butt';
   // drain warning between the flippers
   ctx.fillStyle = 'rgba(255,60,60,0.16)'; ctx.fillRect(446, 548, 68, 30);
-  neonText('DRAIN', 480, 561, 13, '#ff5040');
+  ctx.fillStyle = 'rgba(30,4,4,0.82)'; rr(442, 512, 76, 22, 11); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,80,64,0.8)'; ctx.lineWidth = 1.6; ctx.stroke();
+  neonText('▼ DRAIN', 480, 528, 13, '#ff6a58');
   // walls: chrome rails with neon pinstripes
   for (const [x, y, w, h] of level.walls) {
     ctx.fillStyle = 'rgba(0,0,0,0.5)'; rr(x + 4, y + 6, w, h, 5); ctx.fill();
@@ -685,8 +799,8 @@ function drawTable(t) {
       ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.beginPath(); ctx.arc(rx2 - 0.8, ry2 - 0.8, 1, 0, 7); ctx.fill();
       ctx.fillStyle = 'rgba(30,40,60,0.9)';
     }
-    ctx.strokeStyle = th.neon2; ctx.lineWidth = 2; ctx.globalAlpha = 0.55 + 0.3 * Math.sin(t * 4 + x);
-    ctx.shadowColor = th.neon2; ctx.shadowBlur = 8;
+    ctx.strokeStyle = th.neon2; ctx.lineWidth = 2; ctx.globalAlpha = bakingTable ? 0 : 0.55 + 0.3 * Math.sin(t * 4 + x);
+    ctx.shadowColor = th.neon2; ctx.shadowBlur = bakingTable ? 0 : 8;
     ctx.beginPath();
     if (horiz) { ctx.moveTo(x + 6, y + h / 2); ctx.lineTo(x + w - 6, y + h / 2); }
     else { ctx.moveTo(x + w / 2, y + 6); ctx.lineTo(x + w / 2, y + h - 6); }
@@ -771,8 +885,6 @@ function drawPinballElements(t) {
     ctx.fillStyle = 'rgba(255,255,255,0.9)';
     ctx.beginPath(); ctx.ellipse(-b.r * 0.34, -b.r * 0.42, b.r * 0.2, b.r * 0.11, -0.6, 0, 7); ctx.fill();
     ctx.restore();
-    ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.font = '700 10px Arial'; ctx.textAlign = 'center';
-    ctx.fillText('250', b.x, b.y + b.r + 13);
   }
   // flippers: classic white bats with red rubber
   for (const f of flippers) {
@@ -812,6 +924,11 @@ function drawPinballElements(t) {
     const pg2 = ctx.createLinearGradient(0, 530, 0, 380);
     pg2.addColorStop(0, '#5affbe'); pg2.addColorStop(0.6, '#ffd23e'); pg2.addColorStop(1, '#ff5040');
     ctx.fillStyle = pg2; rr(px - 32, 530 - ph, 10, ph, 4); ctx.fill();
+    // perfect-plunge sweet spot (charge 0.55-0.88)
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
+    ctx.strokeRect(px - 35, 530 - 150 * 0.88, 16, 150 * 0.33);
+    ctx.fillStyle = '#ffffff'; ctx.font = '900 10px Arial'; ctx.textAlign = 'center';
+    ctx.fillText('★', px - 27, 530 - 150 * 0.88 - 5);
     neonText(charging ? 'RELEASE!' : 'HOLD SPACE', 480, 470, 26, th.accent);
     ctx.fillStyle = '#cfe0ff'; ctx.font = '700 15px Arial'; ctx.textAlign = 'center';
     ctx.fillText('charge the plunger, launch into the table', 480, 496);
@@ -912,7 +1029,7 @@ function drawPatrolRoutes(t) {
     const hot = g.state === 'chase', warm = g.state === 'investigate' || g.state === 'suspicious';
     const col = hot ? '255,80,64' : warm ? '255,176,58' : '150,190,255';
     ctx.save();
-    ctx.strokeStyle = `rgba(${col},${hot ? 0.75 : 0.4})`;
+    ctx.strokeStyle = `rgba(${col},${hot ? 0.7 : 0.26})`;
     ctx.lineWidth = hot ? 2.6 : 2;
     ctx.setLineDash([2, 9]); ctx.lineDashOffset = -t * (hot ? 46 : 22);
     ctx.lineCap = 'round';
@@ -923,7 +1040,7 @@ function drawPatrolRoutes(t) {
     ctx.setLineDash([]);
     for (const [x, y] of g.path) {
       const pulse = 3.4 + Math.sin(t * 3.4 + x * 0.05) * 1.1;
-      ctx.fillStyle = `rgba(${col},0.85)`;
+      ctx.fillStyle = `rgba(${col},0.55)`;
       ctx.shadowColor = `rgb(${col})`; ctx.shadowBlur = 8;
       ctx.beginPath(); ctx.arc(x, y, pulse, 0, 7); ctx.fill();
     }
@@ -945,9 +1062,11 @@ function drawGuard(g, t) {
     conePath(g, range);
     const cg = ctx.createRadialGradient(g.x, g.y, 10, g.x, g.y, range);
     const col = danger > 0.6 ? '255,70,60' : danger > 0.25 ? '255,170,60' : '255,225,140';
-    cg.addColorStop(0, `rgba(${col},${0.24 + danger * 0.3})`);
-    cg.addColorStop(1, `rgba(${col},0.04)`);
+    cg.addColorStop(0, `rgba(${col},${0.34 + danger * 0.32})`);
+    cg.addColorStop(0.65, `rgba(${col},${0.16 + danger * 0.2})`);
+    cg.addColorStop(1, `rgba(${col},0.05)`);
     ctx.fillStyle = cg; ctx.fill();
+    ctx.fillStyle = `rgba(${col},${0.1 + danger * 0.14})`; ctx.fill();
     ctx.strokeStyle = `rgba(${col},0.85)`; ctx.lineWidth = 2.2; ctx.stroke();
   }
   ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.beginPath(); ctx.ellipse(g.x, g.y + 18, 22, 9, 0, 0, 7); ctx.fill();
@@ -1025,7 +1144,7 @@ function drawGuard(g, t) {
 function drawChromeBall(x, y, r, spin, masked) {
   ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.beginPath(); ctx.ellipse(x, y + r * 0.85, r * 0.95, r * 0.4, 0, 0, 7); ctx.fill();
   const g = ctx.createRadialGradient(x - r * 0.38, y - r * 0.42, r * 0.1, x, y, r * 1.05);
-  g.addColorStop(0, '#ffffff'); g.addColorStop(0.35, '#d7e2f2'); g.addColorStop(0.72, '#7e90ad'); g.addColorStop(1, '#2c3850');
+  g.addColorStop(0, '#ffffff'); g.addColorStop(0.35, '#eef4ff'); g.addColorStop(0.72, '#a9bcd8'); g.addColorStop(1, '#46587a');
   ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
   ctx.strokeStyle = 'rgba(20,28,46,0.8)'; ctx.lineWidth = 1.4; ctx.stroke();
   // rolling marks so spin reads on screen
@@ -1055,6 +1174,27 @@ function drawChromeBall(x, y, r, spin, masked) {
 
 function drawPlayer(t) {
   const p = player;
+  if (!launching) {
+    // find-yourself ring: the masked ball must never get lost on a dark table
+    const pulse = 1 + Math.sin(t * 5) * 0.07;
+    const glow = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, 52);
+    glow.addColorStop(0, 'rgba(140,230,255,0.34)'); glow.addColorStop(1, 'rgba(140,230,255,0)');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(p.x, p.y, 52, 0, 7); ctx.fill();
+    ctx.strokeStyle = p.sneak ? 'rgba(127,232,216,0.95)' : 'rgba(190,240,255,0.9)';
+    ctx.lineWidth = 2.6; ctx.setLineDash(p.sneak ? [6, 5] : []);
+    ctx.shadowColor = '#7fe8d8'; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(p.x, p.y, (p.r + 7) * pulse, 0, 7); ctx.stroke();
+    ctx.setLineDash([]); ctx.shadowBlur = 0;
+    // speed arc: gold fill = knockout speed reached
+    const frac = Math.min(1, speedOf(p) / 330);
+    if (frac > 0.04) {
+      ctx.strokeStyle = frac >= 1 ? '#ffd23e' : 'rgba(160,200,255,0.75)';
+      ctx.lineWidth = 4; ctx.lineCap = 'round';
+      ctx.shadowColor = '#ffd23e'; ctx.shadowBlur = frac >= 1 ? 12 : 0;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r + 13, Math.PI * 0.75, Math.PI * 0.75 + frac * Math.PI * 1.5); ctx.stroke();
+      ctx.lineCap = 'butt'; ctx.shadowBlur = 0;
+    }
+  }
   // chrome trail
   for (const tr of trail) {
     ctx.fillStyle = `rgba(190,215,255,${0.2 * (1 - tr.t / 0.32)})`;
@@ -1075,50 +1215,55 @@ function drawPlayer(t) {
     ctx.shadowBlur = 0;
   }
   if (hidden) {
-    ctx.fillStyle = 'rgba(160,220,255,0.95)'; ctx.font = '700 12px Arial'; ctx.textAlign = 'center';
-    ctx.fillText('hidden', p.x, p.y - 24);
+    ctx.fillStyle = 'rgba(160,220,255,0.98)'; ctx.font = '900 12px Arial'; ctx.textAlign = 'center';
+    ctx.shadowColor = '#7fb2ff'; ctx.shadowBlur = 8;
+    ctx.fillText('🌙 hidden', p.x, p.y - 30);
+    ctx.shadowBlur = 0;
+  } else if (p.sneak && !launching) {
+    ctx.fillStyle = 'rgba(127,232,216,0.95)'; ctx.font = '900 11px Arial'; ctx.textAlign = 'center';
+    ctx.fillText('sneaking', p.x, p.y - 30);
   }
   if (speedOf(p) > 330 && !launching) {
     ctx.fillStyle = 'rgba(255,210,62,0.95)'; ctx.font = '900 11px Arial'; ctx.textAlign = 'center';
-    ctx.fillText('⚡ KNOCKOUT SPEED', p.x, p.y - 24);
+    ctx.fillText('⚡ KNOCKOUT SPEED', p.x, p.y - 38);
   }
 }
 
 function drawHUD(t) {
   const th = level.theme;
   // dot-matrix scoreboard (DMD), like the backbox display
-  ctx.fillStyle = 'rgba(10,6,2,0.9)'; rr(268, 26, 424, 52, 9); ctx.fill();
+  ctx.fillStyle = 'rgba(10,6,2,0.9)'; rr(268, 22, 424, 46, 9); ctx.fill();
   ctx.strokeStyle = '#8a5427'; ctx.lineWidth = 3; ctx.stroke();
-  ctx.fillStyle = 'rgba(255,140,40,0.16)';
-  for (let y = 34; y < 74; y += 6) for (let x = 278; x < 684; x += 6) { ctx.beginPath(); ctx.arc(x, y, 1.1, 0, 7); ctx.fill(); }
+  ctx.fillStyle = dotPattern('dmd', 6, 1.1, 'rgba(255,140,40,0.16)');
+  ctx.fillRect(274, 27, 412, 36);
   ctx.fillStyle = '#ffb03a'; ctx.shadowColor = '#ff8a1e'; ctx.shadowBlur = 9;
   ctx.textAlign = 'center';
   if (messageT > 0) { // the DMD flashes table messages, like a real backbox
     let size = 17;
     ctx.font = '900 ' + size + 'px "Courier New", monospace';
     while (ctx.measureText(message).width > 404 && size > 10) { size--; ctx.font = '900 ' + size + 'px "Courier New", monospace'; }
-    ctx.fillText(message.toUpperCase(), 480, 60);
+    ctx.fillText(message.toUpperCase(), 480, 52);
   } else {
     ctx.font = '900 29px "Courier New", monospace';
-    ctx.fillText(String(score).padStart(9, '0'), 480, 60);
+    ctx.fillText(String(score).padStart(9, '0'), 480, 52);
   }
   ctx.shadowBlur = 0;
   ctx.fillStyle = '#ffcf8a'; ctx.font = '700 11px "Courier New", monospace';
-  ctx.fillText('SCORE ×' + multiplier + (multiplier > 1 ? '  MULTIPLIER LIT' : ''), 480, 74);
+  ctx.fillText('SCORE ×' + multiplier + (multiplier > 1 ? '  MULTIPLIER LIT' : '') + (bestScore ? '  ·  BEST ' + bestScore.toLocaleString('en-US') : ''), 480, 65);
   // left plate: table + objective
-  ctx.fillStyle = 'rgba(5,8,20,0.78)'; rr(34, 26, 222, 52, 10); ctx.fill();
+  ctx.fillStyle = 'rgba(5,8,20,0.82)'; rr(34, 22, 222, 46, 10); ctx.fill();
   ctx.strokeStyle = th.neon; ctx.lineWidth = 1.8; ctx.stroke();
   ctx.fillStyle = '#ffe9a8'; ctx.font = '900 14.5px Arial'; ctx.textAlign = 'left';
-  ctx.fillText(level.name, 46, 50);
+  ctx.fillText(level.name, 46, 43);
   ctx.fillStyle = '#cfe0ff'; ctx.font = '700 12.5px Arial';
-  ctx.fillText(hasRelic ? 'Relic in hand — EXIT RAMP!' : 'Steal the ' + level.relicName, 46, 70);
+  ctx.fillText(hasRelic ? 'Relic in hand — EXIT RAMP!' : 'Steal the ' + level.relicName, 46, 61);
   // right plate: decoys / time / alarms (kept clear of the shooter lane)
-  ctx.fillStyle = 'rgba(5,8,20,0.78)'; rr(704, 26, 172, 52, 10); ctx.fill();
+  ctx.fillStyle = 'rgba(5,8,20,0.82)'; rr(704, 22, 172, 46, 10); ctx.fill();
   ctx.strokeStyle = th.neon2; ctx.lineWidth = 1.8; ctx.stroke();
   ctx.fillStyle = '#cfe0ff'; ctx.font = '700 13.5px Arial'; ctx.textAlign = 'center';
-  ctx.fillText(`Decoys ×${pebblesLeft} · ${timeInLevel.toFixed(0)}s`, 790, 50);
+  ctx.fillText(`Decoys ×${pebblesLeft} · ${timeInLevel.toFixed(0)}s`, 790, 43);
   ctx.fillStyle = alarms ? '#ff8a7a' : '#8fa8d8'; ctx.font = '700 12.5px Arial';
-  ctx.fillText(`Alarms ${alarms} · Drains ${drains}`, 790, 70);
+  ctx.fillText(`Alarms ${alarms} · Drains ${drains}${isMuted() ? ' · 🔇' : ''}`, 790, 61);
   // tutorial steps on Table 1 + pulsing objective arrow on every table
   if (screen === 'play') {
     const target = hasRelic ? level.exit : level.relic;
@@ -1131,20 +1276,23 @@ function drawHUD(t) {
       ctx.beginPath(); ctx.moveTo(13, 0); ctx.lineTo(-8, -8); ctx.lineTo(-3, 0); ctx.lineTo(-8, 8); ctx.closePath(); ctx.fill();
       ctx.restore(); ctx.shadowBlur = 0;
     }
-    if (levelIdx === 0) {
-      const step = launching ? 'STEP 1/3 · Hold SPACE, release to launch the ball'
-        : !hasRelic ? 'STEP 2/3 · Follow the gold arrow — steal the Moon Pearl (avoid the light cones!)'
-        : 'STEP 3/3 · Pearl stolen! Follow the green arrow to the EXIT RAMP';
-      ctx.fillStyle = 'rgba(4,6,20,0.88)'; rr(180, WORLD.h - 74, 600, 32, 16); ctx.fill();
-      ctx.strokeStyle = hasRelic ? '#5affbe' : '#ffd23e'; ctx.lineWidth = 2; ctx.stroke();
-      ctx.fillStyle = '#ffffff'; ctx.font = '900 15.5px Arial'; ctx.textAlign = 'center';
-      ctx.fillText(step, 480, WORLD.h - 53);
-    }
   }
-  // controls strip
-  ctx.fillStyle = 'rgba(5,8,20,0.66)'; rr(268, WORLD.h - 34, 424, 24, 8); ctx.fill();
-  ctx.fillStyle = '#a9bfe6'; ctx.font = '700 11.5px Arial'; ctx.textAlign = 'center';
-  ctx.fillText('WASD nudge (release = brake) · SHIFT sneak · Q/E or Arrow keys = flippers · CLICK decoy · R restart', 480, WORLD.h - 18);
+  // one bottom strip: tutorial steps on Table 1, controls elsewhere.
+  // It sits over the drain apron only, never over the flippers.
+  if (screen === 'play') {
+    const isTut = levelIdx === 0;
+    const step = launching ? 'STEP 1/3 · Hold SPACE, release in the ★ zone to launch'
+      : !hasRelic ? 'STEP 2/3 · Follow the gold arrow to the Moon Pearl — avoid lantern cones!'
+      : 'STEP 3/3 · Pearl stolen! Follow the green arrow to the EXIT RAMP';
+    const strip = isTut ? step : 'WASD nudge · release = brake · SHIFT sneak · Q/E flippers · CLICK decoy · P pause · M mute · R restart';
+    ctx.font = '900 ' + (isTut ? 15 : 12.5) + 'px Arial';
+    const tw = Math.min(880, ctx.measureText(strip).width + 44);
+    ctx.fillStyle = 'rgba(4,6,20,0.9)'; rr(480 - tw / 2, WORLD.h - 36, tw, 28, 14); ctx.fill();
+    ctx.strokeStyle = isTut ? (hasRelic ? '#5affbe' : '#ffd23e') : 'rgba(140,170,230,0.55)';
+    ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = '#ffffff'; ctx.textAlign = 'center';
+    ctx.fillText(strip, 480, WORLD.h - 17);
+  }
   if (seenFlash > 0) { ctx.fillStyle = `rgba(255,40,30,${seenFlash * 0.32})`; ctx.fillRect(0, 0, WORLD.w, WORLD.h); }
   if (relicFlash > 0) { ctx.fillStyle = `rgba(255,217,110,${relicFlash * 0.42})`; ctx.fillRect(0, 0, WORLD.w, WORLD.h); }
 }
@@ -1163,11 +1311,12 @@ function drawOverlay(title, titleColor, lines, hint, t) {
   ctx.restore();
   ctx.strokeStyle = '#8a5427'; ctx.lineWidth = 10; ctx.strokeRect(8, 8, WORLD.w - 16, WORLD.h - 16);
   ctx.strokeStyle = '#ffd23e'; ctx.lineWidth = 2; ctx.strokeRect(16, 16, WORLD.w - 32, WORLD.h - 32);
-  neonText(title, 480, 168, 54, titleColor);
+  neonText(title, 480, 150, 54, titleColor);
   ctx.fillStyle = '#e6efff'; ctx.font = '700 18px Arial'; ctx.textAlign = 'center';
-  lines.forEach((l, i) => ctx.fillText(l, 480, 222 + i * 31));
-  const blink = Math.sin(t * 4) > -0.35;
-  if (blink) neonText(hint, 480, 222 + lines.length * 31 + 40, 21, '#5affbe');
+  lines.forEach((l, i) => ctx.fillText(l, 480, 208 + i * 33));
+  ctx.globalAlpha = 0.68 + 0.32 * Math.sin(t * 4);
+  neonText(hint, 480, 208 + lines.length * 33 + 44, 21, '#5affbe');
+  ctx.globalAlpha = 1;
 }
 
 function drawTitle(t) {
@@ -1182,9 +1331,8 @@ function drawTitle(t) {
   }
   ctx.restore();
   // halftone print + chrome trim, straight off a 1994 backglass
-  ctx.fillStyle = 'rgba(255,255,255,0.06)';
-  for (let y = 30; y < WORLD.h - 20; y += 22)
-    for (let x = 30 + ((y / 22) % 2) * 11; x < WORLD.w - 20; x += 22) { ctx.beginPath(); ctx.arc(x, y, 1.9, 0, 7); ctx.fill(); }
+  ctx.fillStyle = dotPattern('glass', 22, 1.9, 'rgba(255,255,255,0.06)');
+  ctx.fillRect(24, 24, WORLD.w - 48, WORLD.h - 48);
   ctx.strokeStyle = '#8a5427'; ctx.lineWidth = 12; ctx.strokeRect(8, 8, WORLD.w - 16, WORLD.h - 16);
   ctx.strokeStyle = '#ffd23e'; ctx.lineWidth = 2.4; ctx.strokeRect(17, 17, WORLD.w - 34, WORLD.h - 34);
   // marquee bulbs chasing around the backglass frame
@@ -1218,11 +1366,13 @@ function drawTitle(t) {
   halo.addColorStop(0, 'rgba(210,232,255,0.34)'); halo.addColorStop(1, 'rgba(210,232,255,0)');
   ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(480, 262, 190, 0, 7); ctx.fill();
   ctx.fillStyle = '#f4f9ff'; ctx.shadowColor = '#bcd8ff'; ctx.shadowBlur = 26;
-  ctx.beginPath(); ctx.arc(480, 262, 74, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
-  ctx.fillStyle = '#24104e'; ctx.beginPath(); ctx.arc(508, 244, 64, 0, 7); ctx.fill();
+  ctx.beginPath();
+  ctx.arc(480, 262, 74, 0, 7);
+  ctx.arc(512, 242, 64, 0, 7);
+  ctx.fill('evenodd'); ctx.shadowBlur = 0;
   // twinkling star sparkles
   for (let i = 0; i < 26; i++) {
-    const sx = 70 + (i * 211) % 820, sy = 56 + (i * 83) % 430;
+    const sx = 70 + (i * 211) % 820, sy = 56 + (i * 83) % 250;
     const tw = 0.35 + 0.65 * Math.abs(Math.sin(t * 2.4 + i * 1.7));
     ctx.globalAlpha = tw; ctx.fillStyle = '#ffffff';
     ctx.save(); ctx.translate(sx, sy); ctx.rotate(t * 0.8 + i);
@@ -1231,7 +1381,7 @@ function drawTitle(t) {
   }
   ctx.globalAlpha = 1;
   // decorative bumpers + flippers on the glass
-  const deco = [[150, 150, '#ff2e88'], [810, 150, '#22d3ee'], [120, 420, '#ffd23e'], [840, 420, '#a3e635']];
+  const deco = [[104, 196, '#ff2e88'], [856, 196, '#22d3ee'], [92, 514, '#ffd23e'], [868, 514, '#a3e635']];
   for (const [x, y, c] of deco) {
     const fg = ctx.createRadialGradient(x, y, 4, x, y, 74);
     fg.addColorStop(0, c + 'aa'); fg.addColorStop(1, c + '00');
@@ -1244,7 +1394,7 @@ function drawTitle(t) {
     ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y, 9, 0, 7); ctx.fill();
   }
   for (const side of [-1, 1]) {
-    const px = 480 + side * 150, py = 512, tipx = px - side * 86, tipy = py + 40;
+    const px = 480 + side * 308, py = 540, tipx = px - side * 72, tipy = py + 24;
     ctx.strokeStyle = '#d92b3a'; ctx.lineWidth = 19; ctx.lineCap = 'round';
     ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(tipx, tipy); ctx.stroke();
     ctx.strokeStyle = '#f6f8fc'; ctx.lineWidth = 12;
@@ -1253,6 +1403,8 @@ function drawTitle(t) {
   neonText("PINBALL HEIST '94", 480, 138, 66, '#ff2e88');
   neonText('★ STEAL THE JACKPOT · DODGE THE WARDENS ★', 480, 180, 21, '#22d3ee');
   drawChromeBall(480, 262, 44, t * 1.6, true);
+  ctx.fillStyle = 'rgba(5,4,24,0.78)'; rr(52, 312, 856, 134, 16); ctx.fill();
+  ctx.strokeStyle = 'rgba(140,170,255,0.4)'; ctx.lineWidth = 1.6; ctx.stroke();
   ctx.fillStyle = '#e6efff'; ctx.font = '700 17.5px Arial'; ctx.textAlign = 'center';
   const lines = [
     'You are the chrome ball on four neon tables. Wardens patrol with lanterns.',
@@ -1260,36 +1412,50 @@ function drawTitle(t) {
     'Bumpers, targets and lanes score big — but every ding draws the wardens.',
     'CLICK throws a decoy ball. Fast ball knocks a warden flat. Mind the drain!',
   ];
-  lines.forEach((l, i) => ctx.fillText(l, 480, 340 + i * 27));
+  lines.forEach((l, i) => ctx.fillText(l, 480, 336 + i * 26));
+  ctx.fillStyle = '#a9c8ff'; ctx.font = '700 14px Arial';
+  ctx.fillText('🌙 shadow = safe · lantern cone = danger · dotted line = patrol route · P pause · M mute'
+    + (bestScore ? ' · ★ BEST ' + bestScore.toLocaleString('en-US') : ''), 480, 336 + lines.length * 26);
   // the four tables, as backglass feature lamps
   const chips = [['1 · NEON ALLEY', '#ff2e88'], ['2 · COSMIC CARNIVAL', '#22d3ee'], ['3 · VAULT JACKPOT', '#ffd23e'], ['4 · LUNAR ECLIPSE', '#8ab6ff']];
   chips.forEach(([label, col], i) => {
     const cx = 92 + i * 198, on = Math.floor(t * 2.2) % 4 === i;
-    ctx.fillStyle = 'rgba(5,8,24,0.82)'; rr(cx, 438, 184, 30, 15); ctx.fill();
+    ctx.fillStyle = 'rgba(5,8,24,0.82)'; rr(cx, 454, 184, 30, 15); ctx.fill();
     ctx.strokeStyle = col; ctx.lineWidth = on ? 2.6 : 1.6;
     ctx.shadowColor = col; ctx.shadowBlur = on ? 14 : 4; ctx.stroke(); ctx.shadowBlur = 0;
     ctx.fillStyle = on ? '#ffffff' : '#cfe0ff'; ctx.font = '900 12.5px Arial'; ctx.textAlign = 'center';
-    ctx.fillText(label, cx + 92, 458);
+    ctx.fillText(label, cx + 92, 474);
   });
-  ctx.fillStyle = 'rgba(4,2,16,0.88)'; rr(212, 474, 536, 46, 23); ctx.fill();
+  ctx.fillStyle = 'rgba(4,2,16,0.88)'; rr(212, 492, 536, 46, 23); ctx.fill();
   ctx.strokeStyle = '#ffd23e'; ctx.lineWidth = 2.4; ctx.shadowColor = '#ffd23e'; ctx.shadowBlur = 12; ctx.stroke(); ctx.shadowBlur = 0;
-  ctx.globalAlpha = 0.72 + 0.28 * Math.sin(t * 4); neonText('▶ INSERT COIN — PRESS SPACE ◀', 480, 508, 31, '#ffd23e'); ctx.globalAlpha = 1;
+  ctx.globalAlpha = 0.72 + 0.28 * Math.sin(t * 4); neonText('▶ INSERT COIN — PRESS SPACE ◀', 480, 526, 31, '#ffd23e'); ctx.globalAlpha = 1;
 }
 
 function draw(t) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = '#0a0518'; ctx.fillRect(0, 0, VW, VH);
+  if (VW < VH) {
+    ctx.fillStyle = 'rgba(190,220,255,0.85)';
+    ctx.font = '700 ' + Math.max(13, VW * 0.032) + 'px Arial'; ctx.textAlign = 'center';
+    ctx.fillText('↻ Rotate your device for a bigger table', VW / 2, VH - 26);
+  }
   const sx = shake ? (Math.random() - 0.5) * shake : 0;
   const sy = shake ? (Math.random() - 0.5) * shake : 0;
   ctx.setTransform(SCALE, 0, 0, SCALE, OX + sx * SCALE, OY + sy * SCALE);
   if (!level) loadLevel(0);
   if (screen === 'title') { drawTitle(t); return; }
-  drawTable(t);
+  drawTableCached(t);
   drawExitAndRelic(t);
   drawPinballElements(t);
   for (const r of ripples) {
-    ctx.strokeStyle = `rgba(200,230,255,${0.75 - r.t * 0.55})`; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(r.x, r.y, 8 + r.t * 52, 0, 7); ctx.stroke();
+    const rad = r.radius || 90;
+    const frac = Math.min(1, r.t / 0.85);
+    ctx.strokeStyle = `rgba(200,230,255,${0.8 * (1 - frac)})`; ctx.lineWidth = 2.4;
+    ctx.setLineDash([7, 6]);
+    ctx.beginPath(); ctx.arc(r.x, r.y, 10 + frac * (rad - 10), 0, 7); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = `rgba(200,230,255,${0.35 * (1 - frac)})`;
+    ctx.beginPath(); ctx.arc(r.x, r.y, 6 + frac * rad * 0.55, 0, 7); ctx.stroke();
   }
   drawPatrolRoutes(t);
   for (const g of guards) drawGuard(g, t);
@@ -1300,7 +1466,7 @@ function draw(t) {
     const fade = 1 - pt.t / pt.life;
     ctx.globalAlpha = pt.shape === 'dust' ? fade * 0.5 : fade;
     ctx.fillStyle = pt.color; ctx.strokeStyle = pt.color;
-    ctx.shadowColor = pt.color; ctx.shadowBlur = pt.shape === 'dust' ? 6 : 10;
+    ctx.shadowBlur = 0;
     if (pt.shape === 'star') {
       ctx.save(); ctx.translate(pt.x, pt.y); ctx.rotate(pt.rot || 0);
       const r = pt.r * 2.4;
@@ -1322,31 +1488,85 @@ function draw(t) {
   for (const fl of floaters) {
     ctx.globalAlpha = 1 - fl.t / 1.45;
     const pop = 1 + Math.max(0, 0.5 - fl.t) * 0.9;
-    neonText(fl.text, fl.x, fl.y, Math.round(24 * pop), '#ffd23e');
+    neonText(fl.text, fl.x, fl.y, Math.round(19 * pop), '#ffd23e');
   }
   ctx.globalAlpha = 1;
-  if (screen === 'play' && !launching) {
-    ctx.strokeStyle = 'rgba(127,232,216,0.85)'; ctx.lineWidth = 1.6;
+  if (screen === 'play' && !launching && !paused && mouse.seen) {
+    if (pebblesLeft > 0) {
+      // dotted throw preview: where the decoy ball will clatter
+      const dx = mouse.x - player.x, dy = mouse.y - player.y, m = Math.max(1, Math.hypot(dx, dy));
+      for (let i = 1; i <= 7; i++) {
+        const f = i / 7, px2 = player.x + dx * f, py2 = player.y + dy * f + f * f * 26;
+        ctx.fillStyle = `rgba(127,232,216,${0.75 - f * 0.5})`;
+        ctx.beginPath(); ctx.arc(px2, py2, 4.5 - f * 2, 0, 7); ctx.fill();
+      }
+      ctx.fillStyle = 'rgba(127,232,216,0.9)'; ctx.font = '900 11px Arial'; ctx.textAlign = 'center';
+      ctx.fillText('decoy ×' + pebblesLeft, mouse.x, mouse.y - 20);
+    }
+    ctx.strokeStyle = pebblesLeft > 0 ? 'rgba(127,232,216,0.9)' : 'rgba(255,120,100,0.8)'; ctx.lineWidth = 1.6;
     ctx.beginPath(); ctx.arc(mouse.x, mouse.y, 9, 0, 7); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(mouse.x - 14, mouse.y); ctx.lineTo(mouse.x + 14, mouse.y);
     ctx.moveTo(mouse.x, mouse.y - 14); ctx.lineTo(mouse.x, mouse.y + 14); ctx.stroke();
   }
   if (screen === 'play') drawHUD(t);
+  if (screen === 'play' && paused) {
+    ctx.fillStyle = 'rgba(4,4,18,0.68)'; ctx.fillRect(0, 0, WORLD.w, WORLD.h);
+    neonText('⏸ PAUSED', 480, 272, 46, '#22d3ee');
+    ctx.fillStyle = '#e6efff'; ctx.font = '700 17px Arial'; ctx.textAlign = 'center';
+    ctx.fillText('The wardens hold their breath…', 480, 312);
+    ctx.fillText('P / ESC / click to resume · M ' + (isMuted() ? 'unmute' : 'mute') + ' · R restart table', 480, 344);
+  }
   if (screen === 'caught') drawOverlay('🚨 TILT! CAUGHT', '#ff5040', [
     'A warden grabbed the ball and the table went dark.',
     `Score ${score.toLocaleString('en-US')} · ${level.name} · survived ${timeInLevel.toFixed(0)}s · alarms ${alarms}`,
     'Tip: brake with SHIFT in shadow, or hit them at knockout speed.',
   ], 'PRESS R TO REPLAY THIS TABLE', t);
-  else if (screen === 'levelDone') drawOverlay('✨ JACKPOT COLLECTED', '#5affbe', [
-    `${level.relicName} stolen from ${level.name} in ${timeInLevel.toFixed(0)}s.`,
-    `Score ${score.toLocaleString('en-US')} · alarms ${alarms} · drains ${drains}`,
-    levelIdx + 1 < LEVELS.length ? `Next table: ${LEVELS[levelIdx + 1].name}` : 'That was the last table, champion.',
-  ], 'PRESS SPACE TO CONTINUE', t);
-  else if (screen === 'victory') drawOverlay('🏆 GRAND CHAMPION', '#ffd23e', [
-    `All four jackpots stolen in ${totalTime.toFixed(0)}s.`,
-    `FINAL SCORE ${score.toLocaleString('en-US')} · alarms ${alarms} · drains ${drains}`,
-    alarms === 0 ? 'A ghost run — the wardens saw nothing but lights.' : 'The arcade will hire more wardens tomorrow.',
-  ], 'PRESS SPACE TO PLAY AGAIN', t);
+  else if (screen === 'levelDone') {
+    const b = lastBonus || { unseen: alarms === 0, bonus: 0, timeBonus: 0, levelAlarms: 0, levelDrains: 0 };
+    const stars = b.unseen && b.levelDrains === 0 ? '★★★' : b.levelAlarms <= 1 ? '★★☆' : '★☆☆';
+    drawOverlay('✨ JACKPOT COLLECTED', '#5affbe', [
+      `${level.relicName} stolen from ${level.name} in ${timeInLevel.toFixed(0)}s   ${stars}`,
+      `${b.unseen ? 'UNSEEN bonus' : 'Escape bonus'} +${b.bonus.toLocaleString('en-US')}`
+        + (b.timeBonus ? ` · speed bonus +${b.timeBonus.toLocaleString('en-US')}` : '')
+        + ` · table alarms ${b.levelAlarms} · drains ${b.levelDrains}`,
+      `Score ${score.toLocaleString('en-US')} · total alarms ${alarms} · total drains ${drains}`,
+      levelIdx + 1 < LEVELS.length ? `Next table: ${LEVELS[levelIdx + 1].name}` : 'That was the last table, champion.',
+    ], 'PRESS SPACE TO CONTINUE', t);
+  }
+  else if (screen === 'victory') {
+    const grade = alarms === 0 && drains <= 2 ? 'S — GHOST OF THE ARCADE'
+      : alarms <= 2 ? 'A — MASTER THIEF' : alarms <= 5 ? 'B — NEON BANDIT' : 'C — LOUD BUT RICH';
+    drawOverlay('🏆 GRAND CHAMPION', '#ffd23e', [
+      `All four jackpots stolen in ${totalTime.toFixed(0)}s.`,
+      `FINAL SCORE ${score.toLocaleString('en-US')} · alarms ${alarms} · drains ${drains}`,
+      `GRADE ${grade}` + (bestScore && score >= bestScore ? ' · ★ NEW BEST!' : bestScore ? ` · best ${bestScore.toLocaleString('en-US')}` : ''),
+      'Moon Pearl · Star Sapphire · Golden Relic · Eclipse Crown — the case is empty.',
+      alarms === 0 ? 'A ghost run — the wardens saw nothing but lights.' : 'The arcade will hire more wardens tomorrow.',
+    ], 'PRESS SPACE TO PLAY AGAIN', t);
+    // falling confetti over the backglass
+    if (!REDUCED_MOTION) for (let i = 0; i < 70; i++) {
+      const cx = (i * 137 + Math.sin(t * 1.3 + i) * 22) % WORLD.w;
+      const cy = ((i * 89 + t * (46 + (i % 5) * 13)) % (WORLD.h + 30)) - 15;
+      ctx.save(); ctx.translate(cx, cy); ctx.rotate(t * 2 + i);
+      ctx.fillStyle = ['#ff2e88', '#22d3ee', '#ffd23e', '#5affbe', '#ffe9a8'][i % 5];
+      ctx.globalAlpha = 0.85; ctx.fillRect(-4, -2, 8, 4); ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+    const relics = [['Moon Pearl', '#ff2e88'], ['Star Sapphire', '#22d3ee'], ['Golden Relic', '#ffd23e'], ['Eclipse Crown', '#ffe9a8']];
+    relics.forEach(([name, col], i) => {
+      const gx = 240 + i * 160, gy = 492 + Math.sin(t * 2.4 + i * 1.6) * 4;
+      const gg = ctx.createRadialGradient(gx, gy, 2, gx, gy, 46);
+      gg.addColorStop(0, col + 'aa'); gg.addColorStop(1, col + '00');
+      ctx.fillStyle = gg; ctx.beginPath(); ctx.arc(gx, gy, 46, 0, 7); ctx.fill();
+      ctx.save(); ctx.translate(gx, gy); ctx.rotate(t * 0.9 + i);
+      ctx.fillStyle = col; ctx.shadowColor = col; ctx.shadowBlur = 16;
+      ctx.beginPath();
+      for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4, r = k % 2 ? 8 : 17; ctx[k ? 'lineTo' : 'moveTo'](Math.cos(a) * r, Math.sin(a) * r); }
+      ctx.closePath(); ctx.fill(); ctx.restore(); ctx.shadowBlur = 0;
+      ctx.fillStyle = '#e6efff'; ctx.font = '900 13px Arial'; ctx.textAlign = 'center';
+      ctx.fillText(name, gx, gy + 38);
+    });
+  }
 }
 
 // screenshot staging: ?shot=title|play|alarm|win freezes a representative scene
@@ -1367,10 +1587,11 @@ if (shot) {
       const gp = [[560, 196, 2.7, 0.42], [360, 262, 0.15, 0], [110, 330, -1.2, 0], [850, 320, 1.7, 0], [620, 492, 3.0, 0], [530, 445, 3.0, 0.18]];
       guards.forEach((g, i) => { g.x = gp[i][0]; g.y = gp[i][1]; g.angle = gp[i][2]; g.detect = gp[i][3]; g.walkT = i * 1.7; g.alertPop = i === 0 ? 0.7 : 0; });
       decoys.push({ x: 648, y: 392, vx: 200, vy: -120, r: 8, t: 1, noisy: 0 });
-      ripples.push({ x: 480, y: 356, t: 0.35 });
+      ripples.push({ x: 480, y: 356, t: 0.4, radius: 270 });
       burst(480, 330, '#ffe9a8', 26, 260); burst(300, 238, '#8ab6ff', 16, 200);
       floaters.push({ x: 480, y: 306, t: 0.15, text: 'COMBO +450' });
       message = ''; messageT = 0;
+      mouse.x = 692; mouse.y = 428; mouse.seen = true;
     } else {
       player.x = 452; player.y = 356; player.vx = 240; player.vy = -190; player.spin = 2.2;
       for (let i = 0; i < 14; i++) trail.push({ x: 452 - i * 13, y: 356 + i * 10, t: i * 0.02 });
@@ -1382,7 +1603,7 @@ if (shot) {
       guards[1].state = 'chase'; guards[1].detect = 1; guards[1].x = 372; guards[1].y = 428; guards[1].angle = -0.7; guards[1].alertPop = 0.6;
       if (guards[2]) { guards[2].state = 'stunned'; guards[2].stunT = 2; guards[2].x = 400; guards[2].y = 400; }
       decoys.push({ x: 648, y: 372, vx: 200, vy: -120, r: 8, t: 1, noisy: 0 });
-      ripples.push({ x: 480, y: 308, t: 0.35 });
+      ripples.push({ x: 480, y: 308, t: 0.4, radius: 270 });
       burst(480, 280, '#ffd23e', 22, 240);
       floaters.push({ x: 480, y: 252, t: 0.15, text: 'COMBO +300' });
       seenFlash = 0.35; hasRelic = true; alarms = 1;
@@ -1393,13 +1614,13 @@ if (shot) {
       particles.push({ x: 90 + (i * 167) % 780, y: 70 + (i * 113) % 460, vx: 30, vy: -20, t: 0.2, life: 1.4, color: ['#ffe9a8', '#8ab6ff', '#ff5a7a', '#cfe4ff'][i % 4], r: 1.6 + (i % 3), shape: i % 3 ? 'star' : 'dust', rot: i });
     }
   }
-  if (shot === 'win') { screen = 'victory'; totalTime = 286; alarms = 1; drains = 2; }
+  if (shot === 'win') { screen = 'victory'; totalTime = 286; alarms = 1; drains = 2; bestScore = 264250; }
 }
 
 // test hook (only with ?debug): lets automated playtests read state / jump tables
 if (new URLSearchParams(location.search).has('debug')) {
   window.__game = {
-    get state() { return { screen, levelIdx, hasRelic, launching, score, alarms, drains,
+    get state() { return { screen, levelIdx, hasRelic, launching, score, alarms, drains, paused, pebblesLeft, timeInLevel,
       player: { x: player.x, y: player.y, vx: player.vx, vy: player.vy },
       guards: guards.map((g) => ({ x: g.x, y: g.y, angle: g.angle, detect: g.detect, state: g.state })) }; },
     start(i) { screen = 'play'; score = 0; alarms = 0; drains = 0; loadLevel(i); },
@@ -1407,7 +1628,7 @@ if (new URLSearchParams(location.search).has('debug')) {
 }
 let last = performance.now();
 function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const dt = Math.min(0.083, (now - last) / 1000); last = now;
   if (!shot) update(dt);
   draw(now / 1000);
   requestAnimationFrame(frame);
