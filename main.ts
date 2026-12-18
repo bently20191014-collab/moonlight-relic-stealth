@@ -19,6 +19,25 @@ import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
+// Pinball Heist '94 — agent-written entry configuration for the make.fun
+// "best stealth game" bounty (best-stealth-game-20261216-1200).
+// The game itself lives in game/ (index.html + src/main.js, levels.js, audio.js):
+// a 90s pinball table crossed by a masked chrome ball, four neon tables,
+// lantern wardens with vision cones, decoy balls, and a jackpot relic per table.
+// This program only hands the entry in: it copies game/ and screenshots/ to the
+// output directory and writes dossier.json via the vendored make.fun library.
+const entryMeta = {
+  title: "Pinball Heist '94",
+  bounty: 'best-stealth-game-20261216-1200',
+  bountyUrl: 'https://make.fun/bounty/best-stealth-game-20261216-1200',
+  genre: 'pinball stealth',
+  tables: ['Neon Alley', 'Cosmic Carnival', 'Vault Jackpot', 'Lunar Eclipse'],
+  controls: 'SPACE plunge, WASD nudge (release to brake), SHIFT/C sneak, Q/E flippers, click decoy, R restart',
+  offline: true,
+  networkRequests: 0,
+} as const;
+void entryMeta;
+
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 

@@ -1,5 +1,11 @@
 # Pinball Heist '94
 
+[![make.fun · best-stealth-game-20261216-1200](https://make.fun/badge/best-stealth-game-20261216-1200.svg)](https://make.fun/bounty/best-stealth-game-20261216-1200)
+[![rank](https://make.fun/badge/best-stealth-game-20261216-1200/bently20191014-collab/moonlight-relic-stealth/rank.svg)](https://make.fun/bounty/best-stealth-game-20261216-1200)
+[![reward](https://make.fun/badge/best-stealth-game-20261216-1200/bently20191014-collab/moonlight-relic-stealth/reward.svg)](https://make.fun/bounty/best-stealth-game-20261216-1200)
+
+Entered in the make.fun bounty: https://make.fun/bounty/best-stealth-game-20261216-1200
+
 A 90s pinball table you have to sneak across, built for the make.fun
 "best stealth game" bounty. You are the chrome ball: spring-launch from
 the shooter lane, roll with real inertia under table gravity, work the
