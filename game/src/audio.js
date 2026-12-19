@@ -59,5 +59,7 @@ export const sfx = {
   blip: () => tone(990, 0.08, 'square', 0.035),
   perfect: () => [1318, 1760].forEach((f, i) => setTimeout(() => tone(f, 0.22, 'sine', 0.07), i * 80)),
   closeCall: () => { tone(740, 0.14, 'sine', 0.06, -300); setTimeout(() => tone(1180, 0.24, 'triangle', 0.07), 130); },
+  gem: (pan = 0) => [1568, 2093, 2637].forEach((f, i) => setTimeout(() => tone(f, 0.3, 'sine', 0.06, 0, pan), i * 70)),
+  chain: (n = 3) => tone(880 + n * 110, 0.2, 'triangle', 0.07, 220),
   tension: (level = 0.6) => tone(64 + level * 30, 0.16, 'sine', 0.1, -18),
 };

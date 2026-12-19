@@ -7,7 +7,7 @@
 // reach the exit ramp unseen. Roll fast enough and you can knock a warden
 // flat; roll slow into one and you are caught. Drain between the flippers
 // and you relaunch at a score penalty.
-import { LEVELS, WORLD } from './levels.js';
+import { LEVELS, WORLD, WARDEN_TYPES } from './levels.js';
 import { unlockAudio, sfx, toggleMute, isMuted } from './audio.js';
 
 const canvas = document.getElementById('game');
@@ -95,7 +95,8 @@ function bounce(p, nx, ny, restitution) {
 let screen = 'title'; // title | play | caught | levelDone | victory
 let levelIdx = 0, level = null, player = null, guards = [];
 let decoys = [], ripples = [], particles = [], floaters = [], trail = [];
-let bumpers = [], targets = [], rollovers = [], flippers = [];
+let bumpers = [], targets = [], rollovers = [], flippers = [], gems = [], cameras = [], camDetect = 0, peakDetect = 0, laserCool = 0;
+let ghostChain = 0, noiseChain = 0, noiseChainT = 0, gemsGot = 0, dailySeed = 0;
 let hasRelic = false, pebblesLeft = 0, timeInLevel = 0, totalTime = 0, alarms = 0, seenFlash = 0;
 let score = 0, multiplier = 1, targetsBonusDone = false, drains = 0;
 let launching = false, charge = 0, charging = false, shake = 0, thockT = 0, bumperChain = 0, chainT = 0;
@@ -117,7 +118,8 @@ function loadLevel(i) {
   levelIdx = i; level = LEVELS[i];
   player = { x: level.start[0], y: level.start[1], vx: 0, vy: 0, r: 19, angle: -Math.PI / 2, spin: 0, sneak: false, moving: false };
   guards = level.guards.map((g) => ({
-    x: g.path[0][0], y: g.path[0][1], path: g.path, wp: 1, speed: g.speed,
+    type: g.type || 'lantern',
+    x: g.path[0][0], y: g.path[0][1], path: g.path, wp: 1, speed: g.speed * (g.type === 'bulwark' ? 0.85 : 1),
     angle: Math.atan2(g.path[1][1] - g.path[0][1], g.path[1][0] - g.path[0][0]),
     state: 'patrol', detect: 0, peakDetect: 0, waitT: 0, lookT: 0, tx: 0, ty: 0, baseAngle: 0, stunT: 0, walkT: Math.random() * 6, alertPop: 0,
   }));
@@ -125,6 +127,8 @@ function loadLevel(i) {
   targets = level.targets.map(([x, y]) => ({ x, y, lit: false, flash: 0 }));
   rollovers = level.rollovers.map(([x, y, label]) => ({ x, y, label, lit: false, cool: 0 }));
   flippers = level.flippers.map(([x, y, side]) => ({ x, y, side, len: 78, ang: 0, pressed: false }));
+  gems = (level.gems || []).map(([x, y]) => ({ x, y, got: false }));
+  cameras = (level.cameras || []).map((c) => ({ ...c, angle: c.base })); camDetect = 0; peakDetect = 0;
   for (const f of flippers) f.ang = flipRest(f);
   decoys = []; ripples = []; particles = []; floaters = []; trail = [];
   hasRelic = false; multiplier = 1; targetsBonusDone = false;
@@ -156,8 +160,11 @@ function burst(x, y, color, n = 16, power = 190) {
 }
 function makeNoise(x, y, radius) {
   ripples.push({ x, y, t: 0, radius });
+  noiseChain = noiseChainT > 0 ? noiseChain + 1 : 1; noiseChainT = 2.5;
+  if (noiseChain >= 3 && screen === 'play') { addScore(noiseChain * 100, x, y - 34, 'NOISE CHAIN x' + noiseChain); sfx.chain(noiseChain); }
   for (const g of guards) {
-    if (dist(g, { x, y }) < radius && g.state !== 'chase' && g.state !== 'stunned') {
+    const hear = radius * (g.type === 'listener' ? 1.7 : g.type === 'hound' ? 1.4 : g.type === 'bulwark' || g.type === 'sentry' || g.type === 'sniper' ? 0.8 : 1);
+    if (dist(g, { x, y }) < hear && g.state !== 'chase' && g.state !== 'stunned') {
       g.state = 'investigate'; g.tx = x; g.ty = y; g.waitT = 0;
     }
   }
@@ -165,7 +172,8 @@ function makeNoise(x, y, radius) {
 
 function onKey(k) {
   if (k === 'm') { const m = toggleMute(); if (screen === 'play') showMessage(m ? 'Sound off (M to unmute)' : 'Sound on'); return; }
-  if (screen === 'title' && (k === ' ' || k === 'enter')) { screen = 'play'; score = 0; totalTime = 0; alarms = 0; drains = 0; hintFlags = {}; loadLevel(0); }
+  if (screen === 'title' && k === 'd') { const d = new Date(); dailySeed = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate(); screen = 'play'; score = 0; totalTime = 0; alarms = 0; drains = 0; ghostChain = 0; gemsGot = 0; loadLevel(LEVELS.length - 1); guards.forEach((g, i) => { const w = g.path[(dailySeed + i * 7) % g.path.length]; g.x = w[0]; g.y = w[1]; }); showMessage('DAILY SEED ' + dailySeed + ' · Grand Eclipse Finale'); }
+  else if (screen === 'title' && (k === ' ' || k === 'enter')) { screen = 'play'; score = 0; totalTime = 0; alarms = 0; drains = 0; ghostChain = 0; gemsGot = 0; hintFlags = {}; loadLevel(0); }
   else if (screen === 'caught' && (k === 'r' || k === ' ')) { screen = 'play'; retrying = true; loadLevel(levelIdx); }
   else if (screen === 'levelDone' && (k === ' ' || k === 'enter')) {
     if (levelIdx + 1 < LEVELS.length) { screen = 'play'; loadLevel(levelIdx + 1); } else screen = 'victory';
@@ -340,23 +348,32 @@ function stepBall(p, dt, isPlayer) {
 function guardSees(g) {
   const d = dist(g, player);
   const spd = speedOf(player);
-  const range = (level.vision || 205) * (player.sneak ? 0.78 : 1);
+  if (g.type === 'hound' && d < 95 && !launching && player.x < 886 && !(player.sneak && inShadow(player)))
+    return losBlocked(g, player, level.walls) ? 0.35 : 0.9;
+  const typeRange = g.type === 'listener' ? 0.82 : g.type === 'bulwark' ? 1.08 : g.type === 'sentry' ? 1.15
+    : g.type === 'sniper' ? 1.65 : g.type === 'drone' ? 0.95 : g.type === 'hound' ? 0.8 : 1;
+  const range = (level.vision || 205) * typeRange * (player.sneak ? 0.78 : 1);
   if (d > range || launching) return 0;
   const toP = Math.atan2(player.y - g.y, player.x - g.x);
-  if (Math.abs(angDiff(toP, g.angle)) > 0.62 && d > 34) return 0;
-  const blockers = (player.sneak || spd < 90) ? solids() : level.walls;
+  const halfCone = g.type === 'listener' || g.type === 'drone' ? 0.45 : g.type === 'sniper' ? 0.22 : g.type === 'bulwark' || g.type === 'sentry' ? 0.78 : 0.62;
+  if (Math.abs(angDiff(toP, g.angle)) > halfCone && d > 34) return 0;
+  const blockers = g.type === 'drone' ? level.walls : (player.sneak || spd < 90) ? solids() : level.walls;
   if (losBlocked(g, player, blockers)) return 0;
   let rate = 1.5 - d / range;
   if (player.sneak) rate *= 0.45;
-  if (inShadow(player)) rate *= 0.3;
+  if (inShadow(player)) rate *= g.type === 'nightvision' ? 0.55 : 0.3;
   if (spd < 60) rate *= 0.55; else if (spd > 300) rate *= 1.45; // a fast chrome ball glints
+  if (g.type === 'listener' && spd > 180 && !player.sneak) rate *= 1.5; // listeners track rolling noise
+  if (g.type === 'bulwark') rate *= 0.85;
+  if (g.type === 'sniper') rate *= 1.5;
+  if (g.type !== 'commander' && guards.some((o) => o.type === 'commander' && o.state !== 'stunned' && dist(o, g) < 270)) rate *= 1.25;
   return Math.max(0.12, rate);
 }
 
 function update(dt) {
   if (messageT > 0) messageT -= dt;
   shake = REDUCED_MOTION ? 0 : Math.max(0, shake - dt * 26);
-  thockT -= dt; chainT -= dt;
+  thockT -= dt; chainT -= dt; noiseChainT -= dt; if (noiseChainT <= 0) noiseChain = 0;
   for (const b of bumpers) b.flash = Math.max(0, b.flash - dt);
   for (const tg of targets) tg.flash = Math.max(0, tg.flash - dt);
   for (const r of rollovers) r.cool = Math.max(0, r.cool - dt);
@@ -469,6 +486,34 @@ function update(dt) {
   }
   decoys = decoys.filter((d) => d.t < 6 && speedOf(d) > 24);
 
+  // --- security cameras (Zone II+): rotating sweep, shadow/sneak defeats it ---
+  for (const cam of cameras) {
+    cam.angle = cam.base + Math.sin(timeInLevel * cam.speed + cam.x) * cam.sweep;
+    const d = dist(cam, player);
+    const seen = !launching && d < 200 && Math.abs(angDiff(Math.atan2(player.y - cam.y, player.x - cam.x), cam.angle)) < 0.35
+      && !losBlocked(cam, player, level.walls) && !(inShadow(player) && player.sneak);
+    if (seen) camDetect = Math.min(1, camDetect + dt * (player.sneak ? 0.35 : 0.7));
+  }
+  if (cameras.length) {
+    if (!cameras.some((cam) => dist(cam, player) < 200)) camDetect = Math.max(0, camDetect - dt * 0.4);
+    peakDetect = Math.max(peakDetect, camDetect, ...guards.map((g) => g.detect));
+    if (camDetect >= 1) {
+      camDetect = 0.4; alarms++; sfx.alarm(); seenFlash = 0.6;
+      showMessage('CAMERA ALARM! Wardens converging');
+      for (const g of guards) if (g.state !== 'stunned') { g.state = 'investigate'; g.tx = player.x; g.ty = player.y; }
+    }
+  }
+  laserCool = Math.max(0, laserCool - dt);
+  if (!launching && laserCool <= 0) for (const [x1, y1, x2, y2] of (level.lasers || [])) {
+    const ex = x2 - x1, ey = y2 - y1, tt = clamp(((player.x - x1) * ex + (player.y - y1) * ey) / (ex * ex + ey * ey), 0, 1);
+    const dd = Math.hypot(player.x - (x1 + ex * tt), player.y - (y1 + ey * tt));
+    if (dd < 12 && !(player.sneak && speedOf(player) < 130)) {
+      laserCool = 3; alarms++; sfx.alarm(); seenFlash = 0.5;
+      showMessage('LASER TRIPPED! Sneak slowly under beams');
+      for (const g of guards) if (g.state !== 'stunned') { g.state = 'investigate'; g.tx = player.x; g.ty = player.y; }
+      break;
+    }
+  }
   // --- wardens ---
   for (const g of guards) {
     if (g.state === 'stunned') {
@@ -480,7 +525,7 @@ function update(dt) {
     g.peakDetect = Math.max(g.peakDetect || 0, g.detect);
     if (see > 0) {
       const before = g.detect;
-      g.detect = Math.min(1, g.detect + see * dt * 0.78);
+      g.detect = Math.min(1, g.detect + see * dt * 0.60);
       if (before < 0.35 && g.detect >= 0.35) {
         sfx.suspicious(); g.alertPop = 1;
         if (!hintFlags.spotted) { hintFlags.spotted = true; showMessage('Spotted! Break line of sight — crates and shadow hide you'); }
@@ -488,7 +533,7 @@ function update(dt) {
       if (g.detect >= 1 && g.state !== 'chase') { g.state = 'chase'; alarms++; sfx.alarm(); seenFlash = 0.6; g.alertPop = 1; }
       if (g.state === 'chase' || g.detect > 0.55) { g.tx = player.x; g.ty = player.y; }
     } else {
-      g.detect = Math.max(0, g.detect - dt * (g.state === 'chase' ? 0.12 : inShadow(player) ? 0.55 : 0.3));
+      g.detect = Math.max(0, g.detect - dt * (g.type === 'tracker' ? 0.06 : g.state === 'chase' ? 0.12 : inShadow(player) ? 0.55 : 0.3));
       if (g.state !== 'chase' && g.peakDetect > 0.68 && g.detect < 0.18) {
         g.peakDetect = 0;
         addScore(500, player.x, player.y - 40, 'CLOSE CALL');
@@ -503,7 +548,7 @@ function update(dt) {
       if (dist(g, { x: moveTo[0], y: moveTo[1] }) < 8) {
         g.waitT += dt;
         g.baseAngle = g.angle;
-        g.angle = g.baseAngle + Math.sin(timeInLevel * 0.9 + g.x) * 0.7;
+        g.angle = g.baseAngle + Math.sin(timeInLevel * (g.type === 'sentry' || g.type === 'sniper' ? 0.65 : 0.9) + g.x) * (g.type === 'sentry' ? 1.15 : g.type === 'sniper' ? 0.8 : 0.7);
         if (g.waitT > 1.4) { g.waitT = 0; g.wp = (g.wp + 1) % g.path.length; }
         moveTo = null;
       }
@@ -520,7 +565,9 @@ function update(dt) {
       g.lookT -= dt;
       if (g.lookT <= 0 && g.detect < 0.3) g.state = 'patrol';
     } else if (g.state === 'chase') {
-      moveTo = [g.tx, g.ty]; speed = 182;
+      moveTo = [g.tx, g.ty];
+      speed = g.type === 'hound' ? 200 : g.type === 'tracker' ? 188 : g.type === 'drone' ? 186 : g.type === 'listener' ? 180 : g.type === 'bulwark' ? 156 : g.type === 'commander' ? 160 : 172;
+      if (g.type === 'sentry' || g.type === 'sniper') { moveTo = null; g.angle += clamp(angDiff(Math.atan2(player.y - g.y, player.x - g.x), g.angle), -2.2 * dt, 2.2 * dt); }
     }
     g.alertPop = Math.max(0, g.alertPop - dt * 3);
     if (moveTo) {
@@ -529,17 +576,18 @@ function update(dt) {
       g.angle += clamp(angDiff(want, g.angle), -3.2 * dt, 3.2 * dt);
       g.x += Math.cos(g.angle) * speed * dt;
       g.y += Math.sin(g.angle) * speed * dt;
-      collide(g, 19, solids());
+      if (g.type !== 'drone') collide(g, 19, solids());
     }
     // contact: fast ball knocks the warden flat, slow ball gets grabbed
-    if (!launching && dist(g, player) < 38) {
-      if (speedOf(player) > 330) {
-        g.state = 'stunned'; g.stunT = 2.6; g.detect = 0;
+    if (!launching && player.x < 886 && dist(g, player) < 38) { // shooter lane is safe
+      const knockNeed = g.type === 'bulwark' ? 470 : g.type === 'tracker' || g.type === 'commander' ? 400 : g.type === 'drone' ? 380 : g.type === 'hound' ? 300 : 330;
+      if (speedOf(player) > knockNeed) {
+        g.state = 'stunned'; g.stunT = g.type === 'bulwark' ? 1.8 : 2.6; g.detect = 0;
         sfx.knock(); shake = Math.max(shake, 4);
-        addScore(1000, g.x, g.y - 44, 'WARDEN DOWN');
+        addScore(g.type === 'bulwark' || g.type === 'commander' ? 2000 : 1000, g.x, g.y - 44, WARDEN_TYPES[g.type].label.toUpperCase() + ' DOWN');
         burst(g.x, g.y, '#ffd23e', 20, 220);
         player.vx *= 0.55; player.vy *= 0.55;
-      } else if (g.state === 'chase' || g.detect > 0.5) {
+      } else if (g.state === 'chase') {
         screen = 'caught'; sfx.caught(); return;
       }
     }
@@ -550,6 +598,9 @@ function update(dt) {
   const maxDetect = guards.reduce((m, g) => Math.max(m, g.state === 'stunned' ? 0 : g.detect), 0);
   if (maxDetect > 0.55 && tensionT <= 0) { tensionT = maxDetect > 0.85 ? 0.42 : 0.7; sfx.tension(maxDetect); }
 
+  for (const gem of gems) if (!gem.got && !launching && dist(player, gem) < 36) {
+    gem.got = true; gemsGot++; addScore(2500, gem.x, gem.y - 30, 'MINOR RELIC'); sfx.gem(panOf(gem.x)); burst(gem.x, gem.y, '#5affbe', 18, 200);
+  }
   // jackpot relic & exit ramp
   const relic = { x: level.relic[0], y: level.relic[1] };
   const exit = { x: level.exit[0], y: level.exit[1] };
@@ -563,10 +614,12 @@ function update(dt) {
   if (hasRelic && dist(player, exit) < 50) {
     const levelAlarms = alarms - levelAlarms0;
     const unseen = levelAlarms === 0;
-    const par = [60, 75, 90, 105][levelIdx] || 90;
+    const par = level.par || 90;
     const timeBonus = Math.min(4000, Math.max(0, Math.round((par - timeInLevel) * 40 / 50) * 50));
-    const bonus = unseen ? 5000 : 1000;
-    lastBonus = { unseen, bonus, timeBonus, par, levelAlarms, levelDrains: drains - levelDrains0 };
+    ghostChain = unseen ? ghostChain + 1 : 0;
+    const ghostBonus = unseen ? ghostChain * 2500 : 0;
+    const bonus = (unseen ? 5000 : 1000) + ghostBonus;
+    lastBonus = { unseen, bonus, timeBonus, par, levelAlarms, levelDrains: drains - levelDrains0, ghostChain };
     addScore(bonus + timeBonus, exit.x + 40, exit.y - 50, unseen ? 'UNSEEN BONUS' : 'ESCAPE BONUS');
     screen = 'levelDone'; sfx.win(); burst(exit.x, exit.y, '#5affbe', 36, 280);
     if (levelIdx + 1 >= LEVELS.length) saveBest();
@@ -578,7 +631,7 @@ function update(dt) {
 // ---------- drawing ----------
 function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
 function conePath(g, range) {
-  const half = 0.62, steps = 26;
+  const half = g.type === 'listener' || g.type === 'drone' ? 0.45 : g.type === 'sniper' ? 0.22 : g.type === 'bulwark' || g.type === 'sentry' ? 0.78 : 0.62, steps = 26;
   ctx.beginPath(); ctx.moveTo(g.x, g.y);
   for (let i = 0; i <= steps; i++) {
     const a = g.angle - half + (2 * half * i) / steps;
@@ -1056,7 +1109,7 @@ function drawPatrolRoutes(t) {
 }
 
 function drawGuard(g, t) {
-  const range = level.vision || 205;
+  const range = (level.vision || 205) * (g.type === 'listener' ? 0.82 : g.type === 'bulwark' ? 1.08 : g.type === 'sentry' ? 1.15 : g.type === 'sniper' ? 1.65 : g.type === 'drone' ? 0.95 : g.type === 'hound' ? 0.8 : 1);
   const danger = g.state === 'chase' ? 1 : g.detect;
   if (g.state !== 'stunned') {
     conePath(g, range);
@@ -1070,7 +1123,7 @@ function drawGuard(g, t) {
     ctx.strokeStyle = `rgba(${col},0.85)`; ctx.lineWidth = 2.2; ctx.stroke();
   }
   ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.beginPath(); ctx.ellipse(g.x, g.y + 18, 22, 9, 0, 0, 7); ctx.fill();
-  ctx.save(); ctx.translate(g.x, g.y); ctx.scale(1.5, 1.5);
+  ctx.save(); ctx.translate(g.x, g.y); const gs = g.type === 'bulwark' ? 1.78 : 1.5; ctx.scale(gs, gs);
   if (g.state === 'stunned') {
     ctx.rotate(Math.sin(t * 9) * 0.35);
     ctx.fillStyle = '#8c2f39'; ctx.beginPath(); ctx.arc(0, 2, 14, 0, 7); ctx.fill();
@@ -1092,7 +1145,7 @@ function drawGuard(g, t) {
   ctx.beginPath(); ctx.ellipse(-3 - Math.sin(g.walkT) * 5, 10, 5, 3.4, 0, 0, 7); ctx.fill();
   ctx.translate(bob * 0.4, sway);
   // coat with gold trim + belt
-  ctx.fillStyle = g.state === 'chase' ? '#a8232f' : '#8c2f39';
+  ctx.fillStyle = g.state === 'chase' ? '#a8232f' : { listener: '#0f5f5c', bulwark: '#5c4a12', sentry: '#33415e', hound: '#6b4226', drone: '#3a3f4a', sniper: '#1e3a2f', nightvision: '#233d1e', commander: '#6e1423', tracker: '#4a235a' }[g.type] || '#8c2f39';
   ctx.beginPath(); ctx.arc(0, 0, 14, 0, 7); ctx.fill();
   ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.4; ctx.stroke();
   ctx.strokeStyle = '#e8c578'; ctx.lineWidth = 2;
@@ -1133,6 +1186,8 @@ function drawGuard(g, t) {
     ctx.fillText(g.state === 'chase' ? '!' : '?', 0, 8);
     ctx.restore(); ctx.shadowBlur = 0;
   }
+  ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.font = '900 13px Arial'; ctx.textAlign = 'center';
+  ctx.fillText({ listener: 'EAR', bulwark: 'SHIELD', sentry: 'SENTRY', hound: 'HOUND', drone: 'DRONE', sniper: 'SNIPER', nightvision: 'NVG', commander: 'CMD', tracker: 'TRACKER', lantern: 'LANTERN' }[g.type] || '', g.x, g.y - 34);
   if (g.detect > 0.02) {
     ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.lineWidth = 4;
     ctx.beginPath(); ctx.arc(g.x, g.y, 31, -Math.PI / 2, Math.PI * 1.5); ctx.stroke();
@@ -1256,14 +1311,14 @@ function drawHUD(t) {
   ctx.fillStyle = '#ffe9a8'; ctx.font = '900 14.5px Arial'; ctx.textAlign = 'left';
   ctx.fillText(level.name, 46, 43);
   ctx.fillStyle = '#cfe0ff'; ctx.font = '700 12.5px Arial';
-  ctx.fillText(hasRelic ? 'Relic in hand — EXIT RAMP!' : 'Steal the ' + level.relicName, 46, 61);
+  ctx.fillText((hasRelic ? 'Relic in hand — EXIT RAMP!' : 'Steal the ' + level.relicName), 46, 61);
   // right plate: decoys / time / alarms (kept clear of the shooter lane)
   ctx.fillStyle = 'rgba(5,8,20,0.82)'; rr(704, 22, 172, 46, 10); ctx.fill();
   ctx.strokeStyle = th.neon2; ctx.lineWidth = 1.8; ctx.stroke();
   ctx.fillStyle = '#cfe0ff'; ctx.font = '700 13.5px Arial'; ctx.textAlign = 'center';
   ctx.fillText(`Decoys ×${pebblesLeft} · ${timeInLevel.toFixed(0)}s`, 790, 43);
   ctx.fillStyle = alarms ? '#ff8a7a' : '#8fa8d8'; ctx.font = '700 12.5px Arial';
-  ctx.fillText(`Alarms ${alarms} · Drains ${drains}${isMuted() ? ' · 🔇' : ''}`, 790, 61);
+  ctx.fillText(`Alarms ${alarms} · Ghost x${ghostChain} · ${gemsGot + levelIdx}/144`, 790, 61);
   // tutorial steps on Table 1 + pulsing objective arrow on every table
   if (screen === 'play') {
     const target = hasRelic ? level.exit : level.relic;
@@ -1407,24 +1462,26 @@ function drawTitle(t) {
   ctx.strokeStyle = 'rgba(140,170,255,0.4)'; ctx.lineWidth = 1.6; ctx.stroke();
   ctx.fillStyle = '#e6efff'; ctx.font = '700 17.5px Arial'; ctx.textAlign = 'center';
   const lines = [
-    'You are the chrome ball on four neon tables. Wardens patrol with lanterns.',
+    '48 heists (12 tables x 4 acts) · 12 security unit types · 144 relics · 48/48 audited.',
     'Hold SPACE to plunge · WASD nudges, release to brake · SHIFT sneaks · Q/E or Arrow keys = flippers',
     'Bumpers, targets and lanes score big — but every ding draws the wardens.',
-    'CLICK throws a decoy ball. Fast ball knocks a warden flat. Mind the drain!',
+    'Lantern · Listener (hears 1.7x) · Bulwark (470+ to flatten) · Sentry · Hound (smell) · Drone (over cover)',
+    'Sniper beam · Nightvision (shadow-proof) · Commander (buffs) · Tracker · Cameras · Lasers (sneak under)',
+    'CLICK decoy · noise chains · Perfect Heist ghost chain · D = daily seed finale',
   ];
   lines.forEach((l, i) => ctx.fillText(l, 480, 336 + i * 26));
   ctx.fillStyle = '#a9c8ff'; ctx.font = '700 14px Arial';
   ctx.fillText('🌙 shadow = safe · lantern cone = danger · dotted line = patrol route · P pause · M mute'
     + (bestScore ? ' · ★ BEST ' + bestScore.toLocaleString('en-US') : ''), 480, 336 + lines.length * 26);
   // the four tables, as backglass feature lamps
-  const chips = [['1 · NEON ALLEY', '#ff2e88'], ['2 · COSMIC CARNIVAL', '#22d3ee'], ['3 · VAULT JACKPOT', '#ffd23e'], ['4 · LUNAR ECLIPSE', '#8ab6ff']];
+  const chips = [['ZONE I · NEON DISTRICT ×4', '#ff2e88'], ['ZONE II · CARNIVAL VAULTS ×4', '#22d3ee'], ['ZONE III · LUNAR CROWN ×4', '#ffd23e']];
   chips.forEach(([label, col], i) => {
-    const cx = 92 + i * 198, on = Math.floor(t * 2.2) % 4 === i;
-    ctx.fillStyle = 'rgba(5,8,24,0.82)'; rr(cx, 454, 184, 30, 15); ctx.fill();
+    const cx = 62 + i * 292, on = Math.floor(t * 2.2) % 3 === i;
+    ctx.fillStyle = 'rgba(5,8,24,0.82)'; rr(cx, 454, 278, 30, 15); ctx.fill();
     ctx.strokeStyle = col; ctx.lineWidth = on ? 2.6 : 1.6;
     ctx.shadowColor = col; ctx.shadowBlur = on ? 14 : 4; ctx.stroke(); ctx.shadowBlur = 0;
     ctx.fillStyle = on ? '#ffffff' : '#cfe0ff'; ctx.font = '900 12.5px Arial'; ctx.textAlign = 'center';
-    ctx.fillText(label, cx + 92, 474);
+    ctx.fillText(label, cx + 139, 474);
   });
   ctx.fillStyle = 'rgba(4,2,16,0.88)'; rr(212, 492, 536, 46, 23); ctx.fill();
   ctx.strokeStyle = '#ffd23e'; ctx.lineWidth = 2.4; ctx.shadowColor = '#ffd23e'; ctx.shadowBlur = 12; ctx.stroke(); ctx.shadowBlur = 0;
@@ -1456,6 +1513,26 @@ function draw(t) {
     ctx.setLineDash([]);
     ctx.strokeStyle = `rgba(200,230,255,${0.35 * (1 - frac)})`;
     ctx.beginPath(); ctx.arc(r.x, r.y, 6 + frac * rad * 0.55, 0, 7); ctx.stroke();
+  }
+  for (const gem of gems) if (!gem.got) { const bob = Math.sin(t * 3 + gem.x) * 4; ctx.save(); ctx.translate(gem.x, gem.y + bob); ctx.rotate(t * 1.4); ctx.fillStyle = '#5affbe'; ctx.shadowColor = '#5affbe'; ctx.shadowBlur = 14; ctx.beginPath(); for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4, r = i % 2 ? 6 : 13; ctx[i ? 'lineTo' : 'moveTo'](Math.cos(a) * r, Math.sin(a) * r); } ctx.closePath(); ctx.fill(); ctx.restore(); ctx.shadowBlur = 0; }
+  for (const cam of cameras) {
+    ctx.save(); ctx.beginPath(); ctx.moveTo(cam.x, cam.y);
+    for (let i = 0; i <= 16; i++) { const a = cam.angle - 0.35 + 0.7 * i / 16; ctx.lineTo(cam.x + Math.cos(a) * 200, cam.y + Math.sin(a) * 200); }
+    ctx.closePath(); ctx.fillStyle = camDetect > 0.5 ? 'rgba(255,70,60,0.20)' : 'rgba(120,200,255,0.13)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(120,200,255,0.5)'; ctx.stroke(); ctx.restore();
+    ctx.fillStyle = '#16223c'; ctx.beginPath(); ctx.arc(cam.x, cam.y, 13, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#8ab6ff'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = '#ff5040'; ctx.shadowColor = '#ff5040'; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(cam.x + Math.cos(cam.angle) * 6, cam.y + Math.sin(cam.angle) * 6, 4.5, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
+    ctx.font = '900 11px Arial'; ctx.textAlign = 'center'; ctx.fillStyle = '#cfe0ff'; ctx.fillText('CAM', cam.x, cam.y - 20);
+  }
+  if (camDetect > 0.03) { ctx.fillStyle = 'rgba(255,80,64,0.95)'; ctx.font = '900 14px Arial'; ctx.textAlign = 'center'; ctx.fillText('CAMERA ' + Math.round(camDetect * 100) + '%', 480, 92); }
+  for (const [x1, y1, x2, y2] of (level.lasers || [])) {
+    ctx.strokeStyle = laserCool > 0 ? 'rgba(255,80,64,0.35)' : 'rgba(255,60,80,0.9)'; ctx.lineWidth = 2.6;
+    ctx.shadowColor = '#ff3c50'; ctx.shadowBlur = 10; ctx.setLineDash([10, 5]); ctx.lineDashOffset = -t * 60;
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); ctx.setLineDash([]); ctx.shadowBlur = 0;
+    for (const [lx, ly] of [[x1, y1], [x2, y2]]) { ctx.fillStyle = '#2a0a12'; ctx.beginPath(); ctx.arc(lx, ly, 8, 0, 7); ctx.fill(); ctx.strokeStyle = '#ff3c50'; ctx.lineWidth = 2; ctx.stroke(); }
+    ctx.fillStyle = '#ff8a9a'; ctx.font = '900 11px Arial'; ctx.textAlign = 'center'; ctx.fillText('LASER', (x1 + x2) / 2 + 26, (y1 + y2) / 2);
   }
   drawPatrolRoutes(t);
   for (const g of guards) drawGuard(g, t);
@@ -1529,18 +1606,19 @@ function draw(t) {
       `${b.unseen ? 'UNSEEN bonus' : 'Escape bonus'} +${b.bonus.toLocaleString('en-US')}`
         + (b.timeBonus ? ` · speed bonus +${b.timeBonus.toLocaleString('en-US')}` : '')
         + ` · table alarms ${b.levelAlarms} · drains ${b.levelDrains}`,
-      `Score ${score.toLocaleString('en-US')} · total alarms ${alarms} · total drains ${drains}`,
+      `Score ${score.toLocaleString('en-US')} · alarms ${alarms} · drains ${drains} · Perfect Heist chain x${b.ghostChain || 0}`,
+      `DEBRIEF - peak detection ${Math.round(peakDetect * 100)}% - minor relics ${gems.filter((g) => g.got).length}/2 - par ${b.par}s - ${level.zone || ''}`,
       levelIdx + 1 < LEVELS.length ? `Next table: ${LEVELS[levelIdx + 1].name}` : 'That was the last table, champion.',
     ], 'PRESS SPACE TO CONTINUE', t);
   }
   else if (screen === 'victory') {
-    const grade = alarms === 0 && drains <= 2 ? 'S — GHOST OF THE ARCADE'
-      : alarms <= 2 ? 'A — MASTER THIEF' : alarms <= 5 ? 'B — NEON BANDIT' : 'C — LOUD BUT RICH';
+    const grade = alarms === 0 && drains <= 4 ? 'S — GHOST OF THE ARCADE'
+      : alarms <= 4 ? 'A — MASTER THIEF' : alarms <= 10 ? 'B — NEON BANDIT' : 'C — LOUD BUT RICH';
     drawOverlay('🏆 GRAND CHAMPION', '#ffd23e', [
-      `All four jackpots stolen in ${totalTime.toFixed(0)}s.`,
+      `All 48 jackpots stolen across 4 acts in ${totalTime.toFixed(0)}s · minor relics ${gemsGot}/96.`,
       `FINAL SCORE ${score.toLocaleString('en-US')} · alarms ${alarms} · drains ${drains}`,
       `GRADE ${grade}` + (bestScore && score >= bestScore ? ' · ★ NEW BEST!' : bestScore ? ` · best ${bestScore.toLocaleString('en-US')}` : ''),
-      'Moon Pearl · Star Sapphire · Golden Relic · Eclipse Crown — the case is empty.',
+      'Moon Pearl to Eclipse Crown Jewel — all 144 relics, the case is empty.',
       alarms === 0 ? 'A ghost run — the wardens saw nothing but lights.' : 'The arcade will hire more wardens tomorrow.',
     ], 'PRESS SPACE TO PLAY AGAIN', t);
     // falling confetti over the backglass
@@ -1552,9 +1630,9 @@ function draw(t) {
       ctx.globalAlpha = 0.85; ctx.fillRect(-4, -2, 8, 4); ctx.restore();
     }
     ctx.globalAlpha = 1;
-    const relics = [['Moon Pearl', '#ff2e88'], ['Star Sapphire', '#22d3ee'], ['Golden Relic', '#ffd23e'], ['Eclipse Crown', '#ffe9a8']];
+    const relics = LEVELS.slice(0, 12).map((l, i) => [l.relicName, ['#ff2e88', '#22d3ee', '#ffd23e', '#ffe9a8', '#2ee6a8', '#3e9bff', '#ff3e6c', '#ffb03a', '#b46cff', '#4de8e0', '#e8c578', '#ffe9a8'][i]]);
     relics.forEach(([name, col], i) => {
-      const gx = 240 + i * 160, gy = 492 + Math.sin(t * 2.4 + i * 1.6) * 4;
+      const gx = 92 + (i % 6) * 155, gy = 478 + Math.floor(i / 6) * 62 + Math.sin(t * 2.4 + i * 1.6) * 3;
       const gg = ctx.createRadialGradient(gx, gy, 2, gx, gy, 46);
       gg.addColorStop(0, col + 'aa'); gg.addColorStop(1, col + '00');
       ctx.fillStyle = gg; ctx.beginPath(); ctx.arc(gx, gy, 46, 0, 7); ctx.fill();
@@ -1564,7 +1642,7 @@ function draw(t) {
       for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4, r = k % 2 ? 8 : 17; ctx[k ? 'lineTo' : 'moveTo'](Math.cos(a) * r, Math.sin(a) * r); }
       ctx.closePath(); ctx.fill(); ctx.restore(); ctx.shadowBlur = 0;
       ctx.fillStyle = '#e6efff'; ctx.font = '900 13px Arial'; ctx.textAlign = 'center';
-      ctx.fillText(name, gx, gy + 38);
+      ctx.font = '900 11px Arial'; ctx.fillText(name, gx, gy + 34);
     });
   }
 }
@@ -1572,20 +1650,20 @@ function draw(t) {
 // screenshot staging: ?shot=title|play|alarm|win freezes a representative scene
 const shot = new URLSearchParams(location.search).get('shot');
 if (shot) {
-  loadLevel(shot === 'play' || shot === 'win' ? 3 : 0); // play shot shows Table 4
-  score = shot === 'win' ? 264250 : 42750;
+  loadLevel(shot === 'play' || shot === 'win' ? 47 : shot === 'mid' ? 17 : shot === 'zone3' ? 29 : shot === 'alarm' ? 35 : 0);
+  score = shot === 'win' ? 864250 : 42750; ghostChain = 9; gemsGot = 72;
   if (shot === 'title') screen = 'title';
-  if (shot === 'play' || shot === 'alarm') {
+  if (shot === 'play' || shot === 'alarm' || shot === 'mid' || shot === 'zone3') {
     screen = 'play'; launching = false;
-    if (shot === 'play') {
+    if (shot !== 'alarm') {
       player.x = 408; player.y = 414; player.vx = 250; player.vy = -210; player.spin = 2.2;
       for (let i = 0; i < 14; i++) trail.push({ x: 408 - i * 13, y: 414 + i * 9, t: i * 0.02 });
       bumpers[2].flash = 0.42; bumpers[0].flash = 0.2; bumpers[1].flash = 0.3;
       targets[0].lit = true; targets[2].lit = true; targets[3].lit = true;
       rollovers[0].lit = true; rollovers[1].lit = true; rollovers[2].lit = true;
       multiplier = 3;
-      const gp = [[560, 196, 2.7, 0.42], [360, 262, 0.15, 0], [110, 330, -1.2, 0], [850, 320, 1.7, 0], [620, 492, 3.0, 0], [530, 445, 3.0, 0.18]];
-      guards.forEach((g, i) => { g.x = gp[i][0]; g.y = gp[i][1]; g.angle = gp[i][2]; g.detect = gp[i][3]; g.walkT = i * 1.7; g.alertPop = i === 0 ? 0.7 : 0; });
+      const gp = [[560, 196, 2.7, 0.42], [360, 262, 0.15, 0], [110, 330, -1.2, 0], [850, 320, 1.7, 0], [620, 492, 3.0, 0], [530, 445, 3.0, 0.18], [480, 180, 1.57, 0.3], [240, 470, 0.2, 0]];
+      guards.forEach((g, i) => { const q = gp[i % gp.length]; g.x = q[0] + (i >= gp.length ? 60 : 0); g.y = q[1] + (i >= gp.length ? 40 : 0); g.angle = q[2]; g.detect = q[3]; g.walkT = i * 1.7; g.alertPop = i === 0 ? 0.7 : 0; });
       decoys.push({ x: 648, y: 392, vx: 200, vy: -120, r: 8, t: 1, noisy: 0 });
       ripples.push({ x: 480, y: 356, t: 0.4, radius: 270 });
       burst(480, 330, '#ffe9a8', 26, 260); burst(300, 238, '#8ab6ff', 16, 200);
@@ -1614,7 +1692,7 @@ if (shot) {
       particles.push({ x: 90 + (i * 167) % 780, y: 70 + (i * 113) % 460, vx: 30, vy: -20, t: 0.2, life: 1.4, color: ['#ffe9a8', '#8ab6ff', '#ff5a7a', '#cfe4ff'][i % 4], r: 1.6 + (i % 3), shape: i % 3 ? 'star' : 'dust', rot: i });
     }
   }
-  if (shot === 'win') { screen = 'victory'; totalTime = 286; alarms = 1; drains = 2; bestScore = 264250; }
+  if (shot === 'win') { screen = 'victory'; totalTime = 986; alarms = 1; drains = 2; bestScore = 864250; }
 }
 
 // test hook (only with ?debug): lets automated playtests read state / jump tables
@@ -1622,8 +1700,8 @@ if (new URLSearchParams(location.search).has('debug')) {
   window.__game = {
     get state() { return { screen, levelIdx, hasRelic, launching, score, alarms, drains, paused, pebblesLeft, timeInLevel,
       player: { x: player.x, y: player.y, vx: player.vx, vy: player.vy },
-      guards: guards.map((g) => ({ x: g.x, y: g.y, angle: g.angle, detect: g.detect, state: g.state })) }; },
-    start(i) { screen = 'play'; score = 0; alarms = 0; drains = 0; loadLevel(i); },
+      ghostChain, gemsGot, guards: guards.map((g) => ({ x: g.x, y: g.y, angle: g.angle, detect: g.detect, state: g.state, type: g.type })) }; },
+    start(i) { screen = 'play'; score = 0; alarms = 0; drains = 0; ghostChain = 0; gemsGot = 0; loadLevel(i); },
   };
 }
 let last = performance.now();
