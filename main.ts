@@ -22,7 +22,7 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 // Pinball Heist '94 — agent-written entry configuration for the make.fun
 // "best stealth game" bounty (best-stealth-game-20261216-1200).
 // The game itself lives in game/ (index.html + src/main.js, levels.js, audio.js):
-// a 90s pinball table crossed by a masked chrome ball, four neon tables,
+// a 90s pinball table crossed by a masked chrome ball, 48 heists: twelve neon tables in four acts, twelve security unit types, 144 relics,
 // lantern wardens with vision cones, decoy balls, and a jackpot relic per table.
 // This program only hands the entry in: it copies game/ and screenshots/ to the
 // output directory and writes dossier.json via the vendored make.fun library.
@@ -31,7 +31,8 @@ const entryMeta = {
   bounty: 'best-stealth-game-20261216-1200',
   bountyUrl: 'https://make.fun/bounty/best-stealth-game-20261216-1200',
   genre: 'pinball stealth',
-  tables: ['Neon Alley', 'Cosmic Carnival', 'Vault Jackpot', 'Lunar Eclipse'],
+  tables: ['Neon Alley','Cosmic Carnival','Vault Jackpot','Lunar Eclipse','Emerald Arcade','Sapphire Speedway','Ruby Roulette','Topaz Observatory','Midnight Menagerie','Crystal Conservatory','Obsidian Bank','Grand Eclipse Finale'],
+  acts: 4, heists: 48, unitTypes: ['Lantern','Listener','Bulwark','Sentry','Hound','Drone','Sniper','Nightvision','Commander','Tracker','Camera','Laser'], relics: 144, auditedRoutes: '48/48',
   controls: 'SPACE plunge (perfect-plunge zone), WASD nudge (release to brake), SHIFT/C sneak, Q/E flippers, click decoy with aim preview, P pause, M mute, R restart',
   offline: true,
   networkRequests: 0,
